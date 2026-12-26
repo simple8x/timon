@@ -36,7 +36,7 @@ export function hasSystemd(): boolean {
   if (systemdAvailable !== null) return systemdAvailable;
   if (process.platform !== 'linux') return (systemdAvailable = false);
   systemctlCalls += 1;
-  const r = spawnSync('systemctl', ['--user', 'is-system-running'], { encoding: 'utf8' });
+  const r = spawnSync('systemctl', ['--user', 'is-system-running'], { encoding: 'utf8', timeout: 3_000, maxBuffer: 64 * 1024 });
   // `is-system-running` exits with code != 0 when the state is `degraded`, which
   // in no way prevents creating scopes: we test that an answer is present.
   systemdAvailable = r.error === undefined && typeof r.stdout === 'string' && r.stdout.trim() !== '';
@@ -49,4 +49,16 @@ export function systemctl(args: string[], opts: { timeoutMs?: number } = {}): { 
   if (systemctlForTest) return systemctlForTest(args);
   const r = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8', ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}) });
   return { ok: r.status === 0, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() };
+}
+
+/** Fresh, bounded, read-only evidence. Unlike the boot adapter's cached
+ * capability, it reports a manager which stopped or became unresponsive. */
+export function systemdPreflight(platform: NodeJS.Platform = process.platform): 'verified' | 'unavailable' | 'unknown' {
+  if (platform !== 'linux') return 'unavailable';
+  try {
+    const result = systemctl(['is-system-running'], { timeoutMs: 2_000 });
+    if (/^(running|degraded)$/.test(result.out)) return 'verified';
+    if (!result.ok && /not been booted with systemd|failed to connect to bus|no medium found|not found/i.test(result.out)) return 'unavailable';
+    return 'unknown';
+  } catch { return 'unknown'; }
 }

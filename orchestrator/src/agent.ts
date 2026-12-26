@@ -124,7 +124,7 @@ import { settingBool, settingInt, settingNum } from './settings.js';
 import { boundHookEvent } from './hook-events.js';
 import { appendCappedLine } from './agent-log.js';
 import {
-  MissionFenceBlockedError, missionFenceApplies, missionFenceExpected, missionScopeActive, missionUnixSocketsDenied, profileLimits, releaseFencePolicy, watchFencedLaunch, wrapMissionLaunch,
+  MissionFenceBlockedError, MissionPreflightRefusedError, missionFenceApplies, missionFenceExpected, missionScopeActive, missionUnixSocketsDenied, profileLimits, releaseFencePolicy, watchFencedLaunch, wrapMissionLaunch,
   type MissionFenceOutcome,
 } from './resources.js';
 import {
@@ -161,6 +161,7 @@ import { missionProcessDir, trackMissionProcess } from './host/mission-processes
 import { endMarkedProcesses, leftoverOpsFor, markPrefix, MISSION_MARK, missionMarkPrefix, newMissionMark } from './host/mission-leftovers.js';
 import { closeLaunchSeal, openLaunchSeal } from './backends/launch-seal.js';
 import { assertSpawnPinned, buildSealedSpawn } from './backends/sealed-spawn.js';
+import { requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictWriteRequired } from './strict-host-preflight.js';
 import { parkProviderScratch } from './backends/provider-scratch.js';
 import { packageCacheEnv } from './backends/package-cache-env.js';
 import { launchBackendName, launchForMission, replaceMissionLaunch, resolveLaunchBackend } from './backends/account-launch.js';
@@ -2383,7 +2384,7 @@ export async function spawnAgent(
 function launchFailureCause(err: unknown): InterruptionReason | null {
   // Same for a path the fence refuses (`fencePreflight`): the thread's `fence_refused` names it.
   // And for an `env node` CLI with no Node the host vouches for: a replay meets the same machine.
-  return err instanceof CwdUnusableError || err instanceof MissionFenceBlockedError || err instanceof NoTrustedNodeError
+  return err instanceof CwdUnusableError || err instanceof MissionFenceBlockedError || err instanceof MissionPreflightRefusedError || err instanceof NoTrustedNodeError
     ? null
     : 'crash';
 }
@@ -2585,6 +2586,12 @@ async function launchMissionProcess(
 ): Promise<MissionLaunch> {
   const project = cfg.project ?? projectFromCwd(cfg.cwd) ?? undefined;
   const unguarded = runsUnguarded(cfg.permission_mode);
+  // Also check the actual backend on direct relaunch paths (not only spawnTurn).
+  const source = readOnlySource(dbApi.getMission(missionId)?.source_meta);
+  if (strictWriteRequired(source)) {
+    if (unguarded) throw new MissionPreflightRefusedError('unguarded permission mode cannot qualify');
+    requireStrictProviderDeclaration(backend.name);
+  }
   // Asked once, so that what the provider is told and the fence it gets agree.
   const confinement = missionConfinement(missionId);
   // Another machine caused it: confined whoever owns it, unless the operator wrote the lift.
@@ -2654,7 +2661,9 @@ async function spawnMissionProcess(
   readOnlyCommands?: Exclude<ReadOnlyMission, true>,
 ): Promise<MissionLaunch> {
   const untrusted = trust === 'third-party';
-  const readOnly = isReadOnlySource(dbApi.getMission(missionId)?.source_meta);
+  const source = dbApi.getMission(missionId)?.source_meta;
+  const readOnly = isReadOnlySource(source);
+  const strictWrite = strictWriteRequired(readOnlySource(source));
   const spec: SpawnResult = await buildSealedSpawn(backend, spawnOpts, seal,
     readOnlyCommands && ((built) => scopedReadOnlySpawn(built, readOnlyCommands, missionId, seal, cfg.cwd)));
 
@@ -2730,6 +2739,10 @@ async function spawnMissionProcess(
       otherProjects: otherProjectFolders(project),
     } : {}),
   });
+  if (strictWrite) {
+    try { requireStrictFence(launch.fence); }
+    catch (error) { releaseFencePolicy(launch.fence); throw error; }
+  }
   // Vault slice computed HERE so the inject journal (§8 / §12.8) records the
   // identities without `missionEnv` writing to the database — that function
   // is called from tests that must not fill `secret_access`. inheritEnv
@@ -2832,8 +2845,16 @@ async function spawnMissionProcess(
     tmpDir,
     fence: launch.fence?.state === 'fenced' ? launch.fence.policy : undefined,
   });
-  // Nothing awaited since: a pinned program (a third party's, or one whose identity was checked) is
-  // still the file checked for this launch.
+  // The actual resolved executable and the environment it will receive, not a
+  // cached doctor verdict or an earlier host's sign-in. This check is local only.
+  if (strictWrite) {
+    try {
+      const witness = await requireStrictProvider(backend.name, backendBin, procEnv);
+      witness();
+      requireStrictFence(launch.fence);
+    } catch (error) { releaseFencePolicy(launch.fence); throw error; }
+  }
+  // Nothing awaited between the final pin check and the spawn.
   assertSpawnPinned(spec);
   const proc = host.spawn(launch.cmd, launch.args, {
     cwd: cwd ?? process.cwd(),
@@ -3127,6 +3148,8 @@ async function spawnTurn(args: {
   // capabilities (permissions, connectors) and so must know who will
   // serve the mission.
   const backend = getBackend(cfg.backend);
+  requireStrictHost({ readOnlySource: readOnlyMission, remote: !!backend.openRemoteSession, unguarded: runsUnguarded(cfg.permission_mode) });
+  if (strictWriteRequired(readOnlyMission)) requireStrictProviderDeclaration(backend.name);
   // Whatever brought this backend (the agent's, an override, a quota fallback): one that cannot
   // launch without a shell and file writes does not run the conversion at all.
   const confinement = readOnlyTools ? conversionBackendRefusal(backend.name) : null;

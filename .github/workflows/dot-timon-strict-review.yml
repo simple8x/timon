@@ -31,6 +31,9 @@ jobs:
           cache: npm
           cache-dependency-path: orchestrator/package-lock.json
       - run: npm ci --include=dev
+      - name: Install desktop test dependencies
+        working-directory: desktop
+        run: npm ci --include=dev --ignore-scripts
       - run: npm audit
       - run: npm run build
       - name: Strict, legacy and real authenticated effect tests
@@ -41,6 +44,8 @@ jobs:
           src/plugins-bundled/missions/mcp-toolset-route.test.ts
           src/backends/provider-mcp.test.ts src/remote-mcp/routes.test.ts
           src/official-providers/pi-bridge.test.ts
+          src/strict-host-preflight.test.ts src/backends/binary-identity.test.ts
+          src/plugins-bundled/http/routes.test.ts
   linux-daemon:
     name: Ubuntu full daemon, part ${{ matrix.shard }}
     runs-on: ubuntu-latest

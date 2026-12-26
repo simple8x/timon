@@ -7190,8 +7190,17 @@ async function cmdDoctor(argv) {
   // Same reason: the daemon knows the profiles and owns the fence launcher. Each
   // profile runs that launcher once, under the policy its missions get.
   const fence = await fenceCoverageSection(local);
+  // The strict setting and provider observations belong to the running daemon,
+  // not the CLI's ambient environment or a previously used host.
+  let strictHostPreflight = null;
+  if (local) {
+    try {
+      const response = await httpRaw('GET', '/api/doctor/strict-preflight', undefined, 25_000);
+      if (response.ok) strictHostPreflight = response.body;
+    } catch { /* older or unavailable daemon: no current evidence */ }
+  }
   if (argv.includes('--json')) {
-    process.stdout.write(JSON.stringify({ ...report, backendProfiles, fenceCoverage: fence.report }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({ ...report, backendProfiles, fenceCoverage: fence.report, strictHostPreflight }, null, 2) + '\n');
   } else {
     process.stdout.write(formatDoctor(report));
     process.stdout.write(`\n${formatBackendProfiles(backendProfiles)}`);
@@ -7199,6 +7208,12 @@ async function cmdDoctor(argv) {
       const { formatFenceCoverage } = await loadDist('fence-coverage-report');
       process.stdout.write(`\n${formatFenceCoverage(fence.report, fence.why)}`);
     } catch { /* an older build without the section */ }
+    if (strictHostPreflight) {
+      try {
+        const { formatStrictPreflight } = await loadDist('strict-host-preflight');
+        process.stdout.write(`\n${formatStrictPreflight(strictHostPreflight)}\n`);
+      } catch { /* an older CLI without the formatter */ }
+    }
     // The named traps of the support report (TODO #343): unmarked service,
     // a task that never ran, data behind the version, a foreign port.
     const { findings } = await diagnosticReport();

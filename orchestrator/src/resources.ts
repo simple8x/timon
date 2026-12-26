@@ -453,6 +453,14 @@ export type MissionFenceOutcome =
 
 export type MissionLaunch = { cmd: string; args: string[]; fence: MissionFenceOutcome | null };
 
+/** A strict write-capable mission has an unverified host/provider prerequisite. */
+export class MissionPreflightRefusedError extends Error {
+  constructor(reason: string) {
+    super(`Strict mission preflight refused: ${reason}`);
+    this.name = 'MissionPreflightRefusedError';
+  }
+}
+
 /** `host.isolation.filesystem` is `enforce` and this mission cannot be fenced. */
 export class MissionFenceRefusedError extends Error {
   constructor(message: string) {
@@ -527,7 +535,7 @@ export class MissionFenceBlockedError extends MissionFenceRefusedError {
  * agent is still talking" and answers by queueing the message.
  */
 export function launchErrorStatus(err: unknown, otherwise: number): number {
-  if (err instanceof MissionFenceRefusedError) return 503;
+  if (err instanceof MissionFenceRefusedError || err instanceof MissionPreflightRefusedError) return 503;
   // The agent's folder is gone or closed: the request is fine, the setup is not (TIM-0148).
   if (err instanceof CwdUnusableError) return 409;
   return otherwise;
@@ -541,6 +549,7 @@ export function missionLaunchErrorBody(err: unknown): { error: string; code?: st
   if (err instanceof MissionConfinementRequiredError) return { ...apiError('mission_confinement_required', err.message, { missing: err.missing }) };
   if (err instanceof MissionRemoteExecutionRefusedError) return { ...apiError('mission_remote_execution_refused', err.message, { reason: err.reason }) };
   if (err instanceof MissionFenceRefusedError) return { ...apiError('mission_fence_refused', err.message) };
+  if (err instanceof MissionPreflightRefusedError) return { error: err.message, code: 'mission_preflight_refused' };
   if (err instanceof CwdUnusableError) return { ...apiError('cwd_unusable', err.message, { path: err.path }) };
   return { error: err instanceof Error ? err.message : String(err) };
 }

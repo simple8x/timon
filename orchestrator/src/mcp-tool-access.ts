@@ -10,6 +10,8 @@
 import { missionToolRules } from './agent.js';
 import { mcpToolDenied } from './approval-rules.js';
 import { loadMcpCatalog } from './remote-mcp/catalog.js';
+import { strictTimonEnabled } from './mcp-strict-mode.js';
+export { strictTimonEnabled } from './mcp-strict-mode.js';
 
 /** The server's key in every MCP config Timon writes, hence the `mcp__timon__…` of the rules. */
 const TIMON_SERVER = 'timon';
@@ -22,12 +24,6 @@ export type TimonToolAccess = {
   /** A deliberate server-wide grant authorizes every non-denied tool without opening the whole catalogue up front. */
   readonly wildcard: boolean;
 };
-
-/** The daemon owns this opt-in as well as the provider's stdio process. It must
- * not depend on the environment or headers a mission supplies to a tool call. */
-export function strictTimonEnabled(): boolean {
-  return process.env.TIMON_MCP_HARD_ALLOWLIST === '1';
-}
 
 /** Callers first establish that the requested name belongs to the catalogue. */
 export function timonToolPermitted(access: TimonToolAccess, name: string): boolean {

@@ -1,3 +1,4 @@
+import { parseCliVersion } from '../host/cli-version.js';
 /**
  * Is the program a name resolved to the one the provider means? (`declares.binary.identity`)
  *
@@ -258,6 +259,29 @@ export async function checkBinaryIdentity(
   return verdict(key, identity, {
     answered: run.code === 0 && run.timedOut !== true, output: `${run.stdout}\n${run.stderr}`,
   }, limits);
+}
+
+/** A fresh, bounded local version witness. Only a product declaration whose
+ * identity uses the harmless fixed --version query is supported; no plugin
+ * command, model request, update, or credential value appears in the result. */
+export async function probeIdentifiedVersion(program: string, identity: ProviderBinaryIdentity): Promise<string | null> {
+  const args = identity.args ?? DEFAULT_IDENTITY_ARGS;
+  if (args.length !== 1 || args[0] !== '--version') return null;
+  const launch = probeLaunch(program, args);
+  if (!launch) return null;
+  const run = await withProbeFolder((cwd) => execTree(launch.file, launch.args, {
+    timeout: 3_000, maxBuffer: IDENTITY_MAX_OUTPUT, env: probeEnv(), cwd, sweepOrphans: true,
+  }));
+  if (run.code !== 0 || run.timedOut === true) return null;
+  const output = `${run.stdout}\n${run.stderr}`;
+  const lines = output.split(/\r?\n/).filter((line) => line.trim());
+  if (lines.length > 16) return null;
+  const versions = new Set<string>();
+  for (const line of lines) {
+    const version = parseCliVersion(line);
+    if (version && version.length <= 64 && testIdentityPattern(identity.pattern, line) === true) versions.add(version);
+  }
+  return versions.size === 1 ? [...versions][0]! : null;
 }
 
 /**

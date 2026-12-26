@@ -60,7 +60,7 @@ import {
   type InterruptionDetail,
   type InterruptionReason,
 } from './interruption.js';
-import { MissionFenceBlockedError, MissionFenceRefusedError, MissionRemoteExecutionRefusedError, profileLimits } from './resources.js';
+import { MissionFenceBlockedError, MissionFenceRefusedError, MissionRemoteExecutionRefusedError, MissionPreflightRefusedError, profileLimits } from './resources.js';
 import { fenceMechanismName } from './fence-refusal.js';
 import { codeCloseRefusal, effectiveMergeSha, mergeCloseRefusal, pullRequestCloseRefusal } from './code-gate.js';
 import { pendingRootOf, taskAgentTypeOf, taskFallbackOf, taskRoleOf, taskRepoAgentOf, taskRunnerReason, taskStepAgentOf, userPipelineStepOf,userStepLlmOf, type StepLlm, type StepLlmCache, type UserPipelineStep } from './user-pipeline-step.js';
@@ -2565,6 +2565,11 @@ async function dispatchTick(tick: DispatchWaitTick): Promise<void> {
       if (err instanceof MissionRemoteExecutionRefusedError) {
         spawnFailures.delete(taskId);
         blockOnRemoteExecutionRefusal(task, err);
+        continue;
+      }
+      if (err instanceof MissionPreflightRefusedError) {
+        spawnFailures.delete(taskId);
+        dbApi.updateTaskStatus(task.id, 'BLOCKED', { blockedReason: err.message + ' The mission was not started. Then retry the task.' });
         continue;
       }
       // `enforce` without a fence refuses every launch the same way until

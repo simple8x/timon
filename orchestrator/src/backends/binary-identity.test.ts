@@ -12,7 +12,7 @@ import { join } from 'node:path';
 
 const {
   assertDeclaredIdentity, binaryIdentityRefusal, BinaryIdentityError, checkBinaryIdentity, probeEnv, probeLaunch, resetBinaryIdentityCache,
-  testIdentityPattern,
+  testIdentityPattern, probeIdentifiedVersion,
 } = await import('./binary-identity.js');
 const { setDeclaredBinariesSource } = await import('../host/declared-binaries.js');
 const { EXEC_TREE_MARK } = await import('../host/kill-tree.js');
@@ -332,4 +332,16 @@ test('Windows: only a .exe or a known npm shim is started, anything else is refu
     rmSync(npm, { recursive: true, force: true });
   }
   assert.match(binaryIdentityRefusal('the `codex` pin', 'C:\\x\\run.bat', CURSOR, 'unsupported'), /^`run\.bat` cannot be checked/);
+});
+
+test('strict version probe uses the identified product line and refreshes on replacement', { skip: !posix }, async () => {
+  const identity = { pattern: '^codex-cli ' };
+  const file = stub('strict-version', 'echo "warning 99.0.0"; echo "codex-cli 0.160.0"');
+  assert.equal(await probeIdentifiedVersion(file, identity), '0.160.0');
+  stub('strict-version', 'echo "codex-cli 0.161.0"');
+  assert.equal(await probeIdentifiedVersion(file, identity), '0.161.0');
+  stub('strict-version', 'echo "codex-cli 0.161.0"; echo "codex-cli 0.162.0"');
+  assert.equal(await probeIdentifiedVersion(file, identity), null);
+  stub('strict-version', 'echo "codex-cli 0.162.0"; exit 1');
+  assert.equal(await probeIdentifiedVersion(file, identity), null);
 });

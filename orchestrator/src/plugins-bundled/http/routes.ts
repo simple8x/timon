@@ -22,7 +22,8 @@ import { sseHandler } from '../../sse.js';
 import { getBackendUsage } from '../../usage.js';
 import type { DbViewer } from '../../users/owned.js';
 import { getBackendAccountFor } from '../../backends/accounts.js';
-import { diagnose } from '../../doctor.js';
+import { diagnose, mainAgentAuthEnv } from '../../doctor.js';
+import { refreshStrictPreflight, strictPreflightReport } from '../../strict-host-preflight.js';
 import { fenceCoverage } from '../../fence-coverage.js';
 import { webUiAccess } from '../../web-access.js';
 import { applySetup, isFirstRun, noProviderForSetup, SetupError, type SetupInput } from '../../setup.js';
@@ -107,6 +108,14 @@ export function registerRoutes(app: Router): void {
    * folders of the Timon home. Slow by design (one launcher run per profile),
    * hence a route of its own rather than a field of `/api/doctor`.
    */
+  // Operator-only: the provider path/version and local credential presence are
+  // diagnostic evidence, never an invitation to authenticate or start a model.
+  app.get('/api/doctor/strict-preflight', async (req, res) => {
+    if (!requireSuperadmin(req, res)) return;
+    await refreshStrictPreflight(mainAgentAuthEnv, 'doctor');
+    res.json(strictPreflightReport());
+  });
+
   app.get('/api/doctor/fence-coverage', async (req, res) => {
     if (!requireSuperadmin(req, res)) return;
     try {

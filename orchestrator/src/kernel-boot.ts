@@ -78,6 +78,7 @@ import { traceBootStep } from './boot-trace.js';
 import { backendNames, onBackendsChanged, onCatalogModelsChanged, primeModelDiscovery } from './backends/index.js';
 import { onProviderSignInChanged, primeProviderSignIn, setSignInEnv } from './backends/sign-in-state.js';
 import { mainAgentAuthEnv } from './doctor.js';
+import { refreshStrictPreflight } from './strict-host-preflight.js';
 import { reportBackendBinaries } from './backends/binary-check.js';
 import { expectProviders, providersLoaded } from './backends/registry.js';
 import { dbApi } from './db.js';
@@ -412,6 +413,10 @@ export async function boot(opts: { listen?: boolean; catalog?: readonly ModuleDe
   setSignInEnv(mainAgentAuthEnv);
   await primeProviderSignIn(backendNames());
   providersLoaded();
+  // Local, bounded readiness observations at startup and on registry changes.
+  // Actual launches re-probe; a diagnostic result never authorizes a mission.
+  void refreshStrictPreflight(mainAgentAuthEnv);
+  onBackendsChanged(() => { void refreshStrictPreflight(mainAgentAuthEnv); });
   // Said once the providers shipped as plugins are there: the CLIs the machine cannot run (`codex` among them),
   // and the models of the providers that list them. Neither blocks the boot.
   reportBackendBinaries();
