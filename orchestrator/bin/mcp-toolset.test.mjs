@@ -8,12 +8,12 @@ const tools = [
   { name: 'agent_delete', description: 'Deletes an agent.', inputSchema: {} },
 ];
 
-function setup({ granted = [], denied = [], saved = null } = {}) {
+function setup({ granted = [], denied = [], saved = null, wildcard = false } = {}) {
   return createToolset({
     tools,
     profile: 'chat',
     table: {},
-    readAccess: async () => ({ granted, denied }),
+    readAccess: async () => ({ granted, denied, wildcard }),
     readSaved: async () => saved,
   });
 }
@@ -51,4 +51,10 @@ test('an unreadable live ruleset fails closed for direct execution checks', asyn
     readAccess: async () => { throw new Error('daemon unavailable'); },
   });
   await assert.rejects(set.allowed('kanban_get'), /could not read this agent's tool rules/);
+});
+
+test('an explicit wildcard grant authorizes tools without listing the whole catalogue initially', async () => {
+  const set = setup({ wildcard: true });
+  assert.deepEqual((await set.listed()).map((tool) => tool.name), ['tool_list', 'tool_get', 'kanban_mark_as_done', 'kanban_get', 'agent_delete']);
+  assert.equal(await set.allowed('agent_delete'), true);
 });
