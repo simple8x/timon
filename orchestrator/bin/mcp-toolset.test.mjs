@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createToolset } from './mcp-toolset.mjs';
+import { createToolset, normalizeToolAccess } from './mcp-toolset.mjs';
 
 const tools = [
   { name: 'kanban_mark_as_done', description: 'Mutates a task.', inputSchema: {} },
@@ -57,4 +57,17 @@ test('an explicit wildcard grant authorizes tools without listing the whole cata
   const set = setup({ wildcard: true });
   assert.deepEqual((await set.listed()).map((tool) => tool.name), ['tool_list', 'tool_get', 'kanban_mark_as_done', 'kanban_get', 'agent_delete']);
   assert.equal(await set.allowed('agent_delete'), true);
+});
+
+test('daemon wildcard grants survive the MCP response adapter', () => {
+  assert.deepEqual(normalizeToolAccess({
+    granted: ['kanban_get', 7],
+    denied: ['agent_delete'],
+    wildcard: true,
+  }), {
+    granted: ['kanban_get'],
+    denied: ['agent_delete'],
+    wildcard: true,
+  });
+  assert.equal(normalizeToolAccess({ granted: [], denied: [] }).wildcard, false);
 });
