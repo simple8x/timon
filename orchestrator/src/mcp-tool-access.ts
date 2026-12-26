@@ -3,10 +3,9 @@
  * (`missionToolRules`: the agent's config, its skills' `allowed-tools`, the mission's `extra_allowed_tools`).
  *
  * The server serves a core toolset to a model with a small context window (`TIMON_MCP_TOOLSET`,
- * `bin/mcp-toolset.mjs`) and opens the rest on demand. It reads this answer so that its listing shows no tool the
- * agent's red list refuses, so that it refuses to open one, and so that the tools the agent's grants name are open
- * from the start. The per-call judges (the CLI's own rules, `sessionPermissionGate`) stay as they are: this only
- * keeps the on-demand catalogue from offering what they would refuse.
+ * `bin/mcp-toolset.mjs`) and opens the rest on demand. This answer drives the toolset's listing, opening and
+ * per-call execution gate, and the opt-in hard gate for the full catalogue (`TIMON_MCP_HARD_ALLOWLIST=1`).
+ * The provider's own permission rules and `sessionPermissionGate` remain independent enforcement layers.
  */
 import { missionToolRules } from './agent.js';
 import { mcpToolDenied } from './approval-rules.js';
