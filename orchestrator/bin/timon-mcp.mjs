@@ -73,6 +73,7 @@ import readline from 'node:readline';
 import { TOOLS, runTool, stdioContext, TextResult } from './timon-mcp-catalog.mjs';
 import { compactRequested, compactTool, compactTools, TIMON_COMPACT, TOOL_HELP, toolHelp } from './mcp-compact.mjs';
 import { createToolset, familiesRequested, normalizeToolAccess, toolsetRequested } from './mcp-toolset.mjs';
+import { createHardAllowlist } from './mcp-hard-allowlist.mjs';
 
 // A CLI with a small budget of tool schemas gets every tool in short (`mcp-compact.mjs`), plus `tool_help`.
 const COMPACT = compactRequested();
@@ -89,6 +90,10 @@ const TOOLSET = PROFILE ? createToolset({
   families: PROFILE === 'local' ? familiesRequested() : [],
   ...(COMPACT ? { listedForm: (tool) => compactTool(tool, TIMON_COMPACT[tool.name]) } : {}),
 }) : null;
+// Full-catalogue enforcement is opt-in so existing agents retain their current provider permission behaviour.
+const HARD_ALLOWLIST = !TOOLSET && process.env.TIMON_MCP_HARD_ALLOWLIST === '1'
+  ? createHardAllowlist({ tools: TOOLS, readAccess: readToolAccess })
+  : null;
 // Shallow only here: `tool_help` reads back what it leaves out. The profile's core above is not shallow, `tool_get` opens a tool whole.
 const LISTED = COMPACT ? [...compactTools(TOOLS, TIMON_COMPACT, { shallow: true }), TOOL_HELP] : TOOLS;
 
@@ -161,7 +166,18 @@ rl.on('line', async (line) => {
   }
 
   if (msg.method === 'tools/list') {
-    return send({ jsonrpc: '2.0', id, result: { tools: TOOLSET ? await TOOLSET.listed() : LISTED } });
+    try {
+      let listed = TOOLSET ? await TOOLSET.listed() : LISTED;
+      if (HARD_ALLOWLIST) {
+        const visible = await HARD_ALLOWLIST.listed(TOOLS);
+        const names = new Set(visible.map((tool) => tool.name));
+        listed = LISTED.filter((tool) => names.has(tool.name));
+        if (COMPACT && names.size > 0) listed.push(TOOL_HELP);
+      }
+      return send({ jsonrpc: '2.0', id, result: { tools: listed } });
+    } catch (err) {
+      return send({ jsonrpc: '2.0', id, error: { code: -32000, message: String(err?.message || err) } });
+    }
   }
 
   if (msg.method === 'tools/call') {
@@ -178,6 +194,12 @@ rl.on('line', async (line) => {
       }
       if (TOOLSET && !(await TOOLSET.allowed(name))) {
         throw new Error(`Not allowed for this agent: ${name}. The Timon MCP tool requires an explicit grant.`);
+      }
+      if (HARD_ALLOWLIST) {
+        const checkedName = COMPACT && name === TOOL_HELP.name ? args.name : name;
+        if (!(await HARD_ALLOWLIST.allowed(checkedName))) {
+          throw new Error(`Not allowed for this agent: ${checkedName}. The Timon MCP hard allowlist requires an explicit grant.`);
+        }
       }
       const result = COMPACT && name === TOOL_HELP.name ? toolHelp(TOOLS, args.name) : await runTool(name, args, stdioContext(controller?.signal));
       if (controller?.signal.aborted) return;
