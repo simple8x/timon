@@ -83,8 +83,8 @@ function agyEdit(target: string, opts: { relativeLocations?: boolean } = {}): Ac
   )) as { toolCall: AcpCall };
   const relative = `../${basename(dirname(target))}/${basename(target)}`;
   const text = JSON.stringify(fixture.toolCall)
-    .replaceAll('<NEIGHBOUR>/auto-agy.txt', opts.relativeLocations ? relative : target)
-    .replaceAll('../<NEIGHBOUR_NAME>/auto-agy.txt', relative);
+    .replaceAll('<NEIGHBOUR>/auto-agy.txt', JSON.stringify(opts.relativeLocations ? relative : target).slice(1, -1))
+    .replaceAll('../<NEIGHBOUR_NAME>/auto-agy.txt', JSON.stringify(relative).slice(1, -1));
   return { ...(JSON.parse(text) as AcpCall), toolCallId: `call-${randomUUID()}` };
 }
 

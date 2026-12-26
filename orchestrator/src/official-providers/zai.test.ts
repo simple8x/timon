@@ -9,6 +9,7 @@
 import '../test-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readJsonArgument } from '../../tests/helpers/json-argument.js';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createProviderContext, defineConformanceTests, dialectConformance } from '../../../packages/provider-testing/src/index.js';
@@ -105,7 +106,7 @@ test('Z.ai follows the claude dialect: the product\'s deny list in every guarded
       missionId: `mission-zai-deny-${permission_mode}`, cfg: { cwd: scratch.path, permission_mode, mcp_servers: [], model: 'glm-5.4' },
     } as never, { id: 'zai', cmd: 'claude', env } as never);
     const at = spec.args.indexOf('--settings');
-    return at < 0 ? undefined : (JSON.parse(spec.args[at + 1]!) as { permissions?: { deny?: string[] } }).permissions?.deny;
+    return at < 0 ? undefined : (readJsonArgument(spec.args[at + 1]!) as { permissions?: { deny?: string[] } }).permissions?.deny;
   };
   for (const mode of ['plan', 'default', 'acceptEdits']) assert.ok((await denyOf(mode))?.includes('Bash(timon service *)'), mode);
   assert.equal(await denyOf('bypassPermissions'), undefined);

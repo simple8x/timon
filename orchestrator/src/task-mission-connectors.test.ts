@@ -9,6 +9,7 @@ import './test-home.js';
 import '../tests/helpers/paid-license.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readJsonArgument } from '../tests/helpers/json-argument.js';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -98,7 +99,7 @@ const valueOf = (args: string[], flag: string): string | undefined => {
 const disallowed = (args: string[]): string[] => (valueOf(args, '--disallowedTools') ?? '').split(',').filter(Boolean);
 function settingsOf(args: string[]): Record<string, unknown> {
   const raw = args.flatMap((a, i) => (args[i - 1] === '--settings' ? [a] : []));
-  return Object.assign({}, ...raw.map((r) => JSON.parse(r) as Record<string, unknown>));
+  return Object.assign({}, ...raw.map((r) => readJsonArgument(r) as Record<string, unknown>));
 }
 
 async function launchTask(roleServers: string[] = [], extraMcpServers: string[] = []) {
