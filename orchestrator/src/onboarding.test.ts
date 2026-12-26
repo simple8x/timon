@@ -186,14 +186,27 @@ test('an installer that throws exposes the reason without a made-up command', ()
  * install. The path must stay asynchronous end to end.
  */
 test('installing a prerequisite does not freeze the event loop', async () => {
-  let ticked = false;
-  setImmediate(() => { ticked = true; });
-  const pending = runInstallBinary('claude', APT, () => new Promise((resolve) => {
-    setTimeout(() => resolve({ code: 0, stdout: '', stderr: '' }), 20);
-  }));
-  // If the call were synchronous, nothing else could have run by then.
-  await new Promise((r) => setTimeout(r, 5));
-  assert.equal(ticked, true, 'the loop kept turning during the install');
+  let release!: () => void;
+  const install = new Promise<void>((resolve) => { release = resolve; });
+  let invoked = false;
+  let settled = false;
+  const pending = runInstallBinary('claude', APT, async () => {
+    invoked = true;
+    await install;
+    return { code: 0, stdout: '', stderr: '' };
+  });
+  void pending.then(() => { settled = true; }, () => { settled = true; });
+
+  // Wait for a loop turn while the injected installer is still pending.
+  // Two wall-clock timers can become due together on a busy runner, before
+  // setImmediate runs; a gate checks the ordering without a timing race.
+  try {
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    assert.equal(invoked, true, 'the installer was invoked');
+    assert.equal(settled, false, 'the loop kept turning during the install');
+  } finally {
+    release();
+  }
   assert.equal((await pending).ok, true);
 });
 
