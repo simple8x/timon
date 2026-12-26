@@ -25,6 +25,16 @@
 /** The variable the daemon sets on the `timon` server (`providerMcpPlan`): `task`, `chat`, or absent. */
 export const TOOLSET_ENV = 'TIMON_MCP_TOOLSET';
 
+/** Normalize the daemon's tool-rules response without dropping server-wide grants. */
+export function normalizeToolAccess(answer) {
+  const stringsOf = (value) => Array.isArray(value) ? value.filter((name) => typeof name === 'string') : [];
+  return {
+    granted: stringsOf(answer?.granted),
+    denied: stringsOf(answer?.denied),
+    wildcard: answer?.wildcard === true,
+  };
+}
+
 /** The families a `local` profile lists from the start, comma separated; set by the daemon from the local-LLM settings. */
 export const LOCAL_FAMILIES_ENV = 'TIMON_MCP_LOCAL_FAMILIES';
 
@@ -157,7 +167,7 @@ function requestedNames(args) {
 /**
  * One server process's toolset.
  *
- * `readAccess()` resolves `{ granted, denied }` for this mission (`GET /api/missions/:id/tool-rules`) and is read
+ * `readAccess()` resolves `{ granted, denied }` for this mission (`GET /api/missions/:id/tool-rules`, including its `wildcard` grant) and is read
  * again at each `tool_list` and `tool_get`, so an edit of the agent's rules holds from its next call; it throws
  * when the rules cannot be read, and then nothing opens. `table` holds the short line of each tool
  * (`TIMON_COMPACT`). `listedForm` maps a full definition to the one listed: the compact one when the compact
@@ -186,7 +196,7 @@ export function createToolset({
   async function start() {
     const [access, saved] = await Promise.all([
       readAccess().catch((err) => {
-        process.stderr.write(`[timon-mcp] toolset: the agent's tool rules could not be read, core only: ${err?.message ?? err}\n`);
+        process.stderr.write(`[timon-mcp] toolset: the agent's tool rules could not be read, no tools granted: ${err?.message ?? err}\n`);
         return { granted: [], denied: [] };
       }),
       readSaved().catch((err) => {
