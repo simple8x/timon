@@ -20,6 +20,8 @@ export type TimonToolAccess = {
   readonly granted: readonly string[];
   /** Tools a refusal covers, by name, by server or as every MCP tool, in catalogue order. */
   readonly denied: readonly string[];
+  /** A deliberate server-wide grant authorizes every non-denied tool without opening the whole catalogue up front. */
+  readonly wildcard: boolean;
 };
 
 /** Throws when the agent's config cannot be read: the caller then opens nothing (fail closed). */
@@ -32,5 +34,6 @@ export async function timonToolAccess(missionId: string, agentName: string): Pro
   // A wildcard grant (`mcp__timon__*`) pre-approves calls; it does not ask for the whole catalogue up front.
   const named = new Set(rules.allowed.map((rule) => rule.trim()));
   const granted = names.filter((name) => !refused.has(name) && named.has(`mcp__${TIMON_SERVER}__${name}`));
-  return { granted, denied };
+  const wildcard = rules.allowed.some((rule) => ['mcp__timon', 'mcp__timon__*', 'mcp__*'].includes(rule.trim()));
+  return { granted, denied, wildcard };
 }
