@@ -223,7 +223,7 @@ test('the local-LLM profile reaches the plan: families, browser and forms follow
   }
 });
 
-test('hard allowlist: full catalogue opt-in is passed only to Timon and not to core mode', async () => {
+test('hard allowlist: opt-in is passed to Timon in both full and core modes, not to other servers', async () => {
   const previous = process.env[MCP_HARD_ALLOWLIST_ENV];
   try {
     process.env[MCP_HARD_ALLOWLIST_ENV] = '1';
@@ -234,7 +234,8 @@ test('hard allowlist: full catalogue opt-in is passed only to Timon and not to c
 
     const core = await providerMcpPlan({ spawn, seal: undefined, node: packaged, options: { toolset: 'core' } });
     const coreTimon = core.servers.find((server) => server.role === 'timon');
-    assert.equal(coreTimon?.type === 'stdio' ? coreTimon.env[MCP_HARD_ALLOWLIST_ENV] : undefined, undefined);
+    assert.equal(coreTimon?.type === 'stdio' ? coreTimon.env[MCP_HARD_ALLOWLIST_ENV] : undefined, '1');
+    assert.ok(core.servers.filter((server) => server.role !== 'timon').every((server) => server.type !== 'stdio' || server.env[MCP_HARD_ALLOWLIST_ENV] === undefined));
     assert.equal(coreTimon?.type === 'stdio' ? coreTimon.env.TIMON_MCP_TOOLSET : undefined, 'chat');
   } finally {
     if (previous === undefined) delete process.env[MCP_HARD_ALLOWLIST_ENV];
@@ -246,9 +247,11 @@ test('hard allowlist: unset is legacy-compatible', async () => {
   const previous = process.env[MCP_HARD_ALLOWLIST_ENV];
   try {
     delete process.env[MCP_HARD_ALLOWLIST_ENV];
-    const plan = await providerMcpPlan({ spawn, seal: undefined, node: packaged });
-    const timon = plan.servers.find((server) => server.role === 'timon');
-    assert.equal(timon?.type === 'stdio' ? timon.env[MCP_HARD_ALLOWLIST_ENV] : undefined, undefined);
+    for (const toolset of ['full', 'core'] as const) {
+      const plan = await providerMcpPlan({ spawn, seal: undefined, node: packaged, options: { toolset } });
+      const timon = plan.servers.find((server) => server.role === 'timon');
+      assert.equal(timon?.type === 'stdio' ? timon.env[MCP_HARD_ALLOWLIST_ENV] : undefined, undefined);
+    }
   } finally {
     if (previous === undefined) delete process.env[MCP_HARD_ALLOWLIST_ENV];
     else process.env[MCP_HARD_ALLOWLIST_ENV] = previous;

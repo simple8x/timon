@@ -80,18 +80,20 @@ const COMPACT = compactRequested();
 // A model with a small context window gets the core of its profile, and opens the rest with `tool_get`
 // (`mcp-toolset.mjs`, which replaces `tool_help`). Combined with the compact catalogue, the core is listed short.
 const PROFILE = toolsetRequested();
+const STRICT = process.env.TIMON_MCP_HARD_ALLOWLIST === '1';
 const TOOLSET = PROFILE ? createToolset({
   tools: TOOLS,
   profile: PROFILE,
   table: TIMON_COMPACT,
   readAccess: readToolAccess,
+  hardAllowlist: STRICT,
   readSaved: readSavedToolset,
   save: saveToolset,
   families: PROFILE === 'local' ? familiesRequested() : [],
   ...(COMPACT ? { listedForm: (tool) => compactTool(tool, TIMON_COMPACT[tool.name]) } : {}),
 }) : null;
-// Full-catalogue enforcement is opt-in so existing agents retain their current provider permission behaviour.
-const HARD_ALLOWLIST = !TOOLSET && process.env.TIMON_MCP_HARD_ALLOWLIST === '1'
+// Enforcement in both catalogue modes is opt-in; legacy agents keep upstream permissions.
+const HARD_ALLOWLIST = !TOOLSET && STRICT
   ? createHardAllowlist({ tools: TOOLS, readAccess: readToolAccess })
   : null;
 // Shallow only here: `tool_help` reads back what it leaves out. The profile's core above is not shallow, `tool_get` opens a tool whole.
@@ -121,6 +123,14 @@ const stringsOf = (value) => (Array.isArray(value) ? value.filter((name) => type
 /** Which tools this mission may use, as the daemon judges its calls (`GET /api/missions/:id/tool-rules`). */
 async function readToolAccess() {
   const answer = await missionCall('GET', 'tool-rules');
+  // Tolerant normalization is retained for legacy daemons, but a malformed strict
+  // ruleset must never turn a missing deny list into an unrestricted wildcard.
+  if (STRICT && (!answer || answer.ok === false
+    || !Array.isArray(answer.granted) || !answer.granted.every((name) => typeof name === 'string')
+    || !Array.isArray(answer.denied) || !answer.denied.every((name) => typeof name === 'string')
+    || (answer.wildcard !== undefined && typeof answer.wildcard !== 'boolean'))) {
+    throw new Error('Invalid Timon MCP tool rules');
+  }
   return normalizeToolAccess(answer);
 }
 
@@ -192,7 +202,7 @@ rl.on('line', async (line) => {
         if (own.changed) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
         return send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: own.text }] } });
       }
-      if (TOOLSET && !(await TOOLSET.allowed(name))) {
+      if (STRICT && TOOLSET && !(await TOOLSET.allowed(name))) {
         throw new Error(`Not allowed for this agent: ${name}. The Timon MCP tool requires an explicit grant.`);
       }
       if (HARD_ALLOWLIST) {

@@ -8,10 +8,11 @@ const tools = [
   { name: 'agent_delete', description: 'Deletes an agent.', inputSchema: {} },
 ];
 
-function setup({ granted = [], denied = [], saved = null, wildcard = false } = {}) {
+function setup({ granted = [], denied = [], saved = null, wildcard = false, hardAllowlist = true } = {}) {
   return createToolset({
     tools,
     profile: 'chat',
+    hardAllowlist,
     table: {},
     readAccess: async () => ({ granted, denied, wildcard }),
     readSaved: async () => saved,
@@ -47,7 +48,7 @@ test('a refusal overrides an explicit grant, including for direct calls', async 
 
 test('an unreadable live ruleset fails closed for direct execution checks', async () => {
   const set = createToolset({
-    tools, profile: 'chat', table: {},
+    tools, profile: 'chat', table: {}, hardAllowlist: true,
     readAccess: async () => { throw new Error('daemon unavailable'); },
   });
   await assert.rejects(set.allowed('kanban_get'), /could not read this agent's tool rules/);

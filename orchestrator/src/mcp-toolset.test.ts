@@ -341,7 +341,7 @@ type Rpc = { id?: number; method?: string; result?: { tools?: Tool[]; content?: 
  * processes. `toolsetRoute`: `store` keeps it like the daemon, `absent` answers 404 (a daemon without the route),
  * `broken` answers 500. Any other path answers 404.
  */
-async function standInDaemon(access: Access, toolsetRoute: 'store' | 'absent' | 'broken' = 'store'): Promise<{
+async function standInDaemon(access: Access | (() => unknown), toolsetRoute: 'store' | 'absent' | 'broken' = 'store'): Promise<{
   url: string; seen: string[]; stored: { names: string[] | null; auth: string[] }; close(): void;
 }> {
   const seen: string[] = [];
@@ -350,7 +350,14 @@ async function standInDaemon(access: Access, toolsetRoute: 'store' | 'absent' | 
     seen.push(`${req.method} ${req.url} ${req.headers['x-timon-mission'] ?? ''}`);
     res.setHeader('content-type', 'application/json');
     const answer = (status: number, body: unknown) => { res.statusCode = status; res.end(JSON.stringify(body)); };
-    if (req.url === '/api/missions/m-toolset/tool-rules') return answer(200, { ok: true, ...access });
+    if (req.url === '/api/missions/m-toolset/tool-rules') {
+      const rules = typeof access === 'function' ? access() : access;
+      if (rules === null) return answer(503, { error: 'rules unavailable' });
+      return answer(200, { ok: true, ...(rules as object) });
+    }
+    if (req.url === '/api/tasks/strict-test' && req.method === 'GET') {
+      return answer(200, { task: { id: 'strict-test', title: 'mock task' } });
+    }
     if (req.url !== '/api/missions/m-toolset/mcp-toolset' || toolsetRoute === 'absent') return answer(404, { error: 'nope' });
     if (toolsetRoute === 'broken') return answer(500, { error: 'boom' });
     stored.auth.push(String(req.headers.authorization ?? ''));
@@ -368,7 +375,7 @@ async function standInDaemon(access: Access, toolsetRoute: 'store' | 'absent' | 
 }
 
 /** Sends `requests` in order, each after the previous answer; returns every message the server wrote. */
-async function session(env: Record<string, string>, requests: Array<{ id: number; method: string; params?: unknown }>): Promise<Rpc[]> {
+async function session(env: Record<string, string>, requests: Array<{ id: number; method: string; params?: unknown; before?: () => void }>): Promise<Rpc[]> {
   const child = spawn(process.execPath, [join(BIN, 'timon-mcp.mjs')], {
     env: { PATH: process.env.PATH ?? '', TIMON_HOME: HOME, ...env },
     stdio: ['pipe', 'pipe', 'ignore'],
@@ -381,7 +388,8 @@ async function session(env: Record<string, string>, requests: Array<{ id: number
     if (typeof message.id === 'number') waiting.get(message.id)?.();
   });
   try {
-    for (const request of requests) {
+    for (const { before, ...request } of requests) {
+      before?.();
       const answered = new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`no answer to ${request.method}`)), 15_000);
         waiting.set(request.id, () => { clearTimeout(timer); resolve(); });
@@ -521,3 +529,47 @@ test('a local profile lists the families the operator opened, after the core, in
   assert.ok(names(wide).length > names(plain).length);
   assert.deepEqual(names(plain), names(await make('local', undefined, true).listed()), 'no family, no change');
 });
+
+
+for (const profile of ['full', 'task', 'local'] as const) {
+  test(`strict ${profile}: JSON-RPC direct calls, revocation, invalid rules and outage fail closed`, async () => {
+    let rules: unknown = { granted: ['kanban_get'], denied: [], wildcard: false };
+    const daemon = await standInDaemon(() => rules);
+    try {
+      const env = {
+        TIMON_MCP_HARD_ALLOWLIST: '1', TIMON_ORCH_URL: daemon.url,
+        TIMON_MISSION_ID: 'm-toolset', TIMON_API_TOKEN: 'mission-token',
+        ...(profile === 'full' ? {} : { TIMON_MCP_TOOLSET: profile }),
+      };
+      const read = { name: 'kanban_get', arguments: { id: 'strict-test' } };
+      const write = { name: 'kanban_mark_as_done', arguments: { id: 'strict-test' } };
+      const msgs = await session(env, [
+        { id: 1, method: 'tools/list' },
+        { id: 2, method: 'tools/call', params: read },
+        { id: 3, method: 'tools/call', params: write },
+        ...(profile === 'full' ? [] : [{ id: 4, method: 'tools/call', params: { name: 'tool_get', arguments: { names: ['kanban_mark_as_done'] } } }]),
+        { id: 5, method: 'tools/list', before: () => { rules = { granted: [], denied: [], wildcard: false }; } },
+        { id: 6, method: 'tools/call', params: read },
+        { id: 7, method: 'tools/call', params: read, before: () => { rules = { granted: [], wildcard: true }; } },
+        { id: 8, method: 'tools/call', params: read, before: () => { rules = null; } },
+        { id: 9, method: 'tools/list' },
+      ]);
+      const byId = (id: number) => msgs.find((msg) => msg.id === id)!;
+      const meta = profile === 'full' ? [] : ['tool_list', 'tool_get'];
+      assert.deepEqual(names(byId(1).result?.tools ?? []), [...meta, 'kanban_get']);
+      assert.equal(byId(2).result?.isError, undefined);
+      assert.equal(JSON.parse(byId(2).result?.content?.[0]?.text ?? '{}').id, 'strict-test');
+      for (const id of [3, ...(profile === 'full' ? [] : [4]), 6, 7, 8]) {
+        assert.equal(byId(id).result?.isError, true, `request ${id} denied`);
+      }
+      assert.deepEqual(names(byId(5).result?.tools ?? []), meta, 'revoked tools are no longer listed');
+      assert.match(byId(7).result?.content?.[0]?.text ?? '', /Invalid Timon MCP tool rules/);
+      assert.match(byId(8).result?.content?.[0]?.text ?? '', /rules unavailable/);
+      assert.equal(byId(9).result, undefined, 'failed rules read cannot return a catalogue');
+      // One permitted read reaches the mock daemon; refused direct writes and reads never reach their handlers.
+      assert.deepEqual(daemon.seen.filter((line) => !line.includes('/api/missions/')), [
+        'GET /api/tasks/strict-test m-toolset',
+      ]);
+    } finally { daemon.close(); }
+  });
+}

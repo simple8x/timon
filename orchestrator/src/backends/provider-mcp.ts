@@ -110,7 +110,7 @@ function withCompactCatalog(server: ProviderMcpServer): ProviderMcpServer {
  */
 export const MCP_TOOLSET_ENV = 'TIMON_MCP_TOOLSET';
 
-/** Opt-in hard enforcement for the full `timon` catalogue; absent keeps legacy provider behaviour. */
+/** Opt-in hard enforcement for the `timon` catalogue (full or core); absent keeps legacy provider behaviour. */
 export const MCP_HARD_ALLOWLIST_ENV = 'TIMON_MCP_HARD_ALLOWLIST';
 
 /** Read by the same server for the `local` profile: the families of tools listed from the start, comma separated. */
@@ -240,8 +240,8 @@ export async function providerMcpPlan(input: {
   }
 
   let planned: ProviderMcpServer[] = input.options?.compactCatalog === true ? servers.map(withCompactCatalog) : servers;
-  // The opt-in applies to the full catalogue only; core mode already has its own per-call hard gate.
-  if (process.env[MCP_HARD_ALLOWLIST_ENV] === '1' && input.options?.toolset !== 'core') {
+  // The same explicit opt-in is required for both full and core catalogues.
+  if (process.env[MCP_HARD_ALLOWLIST_ENV] === '1') {
     planned = planned.map(withHardAllowlist);
   }
   if (input.options?.toolset === 'core') {

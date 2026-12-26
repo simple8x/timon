@@ -177,9 +177,10 @@ function requestedNames(args) {
  * null when there is none; `save(names)` hands the list over after each opening. Both may throw: a list that
  * cannot be read starts from the core, a list that cannot be saved still opens the tools in this process.
  */
+// hardAllowlist opts into live explicit grants; the core and families are not authorization.
 export function createToolset({
   tools, profile, table, readAccess, listedForm = (tool) => tool,
-  readSaved = async () => null, save = async () => {}, families = [],
+  readSaved = async () => null, save = async () => {}, families = [], hardAllowlist = false,
 }) {
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   const core = new Set(CORES[profile] ?? CORE_TASK);
@@ -196,7 +197,7 @@ export function createToolset({
   async function start() {
     const [access, saved] = await Promise.all([
       readAccess().catch((err) => {
-        process.stderr.write(`[timon-mcp] toolset: the agent's tool rules could not be read, no tools granted: ${err?.message ?? err}\n`);
+        process.stderr.write(`[timon-mcp] toolset: the agent's tool rules could not be read, ${hardAllowlist ? 'no tools granted' : 'core only'}: ${err?.message ?? err}\n`);
         return { granted: [], denied: [] };
       }),
       readSaved().catch((err) => {
@@ -207,14 +208,14 @@ export function createToolset({
     const denied = new Set(access.denied);
     const granted = new Set(access.granted);
     // Catalogue order, never the order of the rules: two missions of one agent start from the same list.
-    const initial = tools.map((tool) => tool.name).filter((name) => !denied.has(name) && (granted.has(name) || (access.wildcard === true && core.has(name))));
+    const initial = tools.map((tool) => tool.name).filter((name) => !denied.has(name) && (granted.has(name) || (core.has(name) && (!hardAllowlist || access.wildcard === true))));
     if (!Array.isArray(saved)) {
       open = initial;
       return;
     }
     // The previous process's list, in its order: what the conversation was shown. A tool refused since, or gone
     // from the catalogue, drops out; the start set the rules give now follows at the end, so nothing it holds is lost.
-    const replayed = [...new Set(saved)].filter((name) => typeof name === 'string' && byName.has(name) && (granted.has(name) || access.wildcard === true) && !denied.has(name));
+    const replayed = [...new Set(saved)].filter((name) => typeof name === 'string' && byName.has(name) && (!hardAllowlist || granted.has(name) || access.wildcard === true) && !denied.has(name));
     const kept = new Set(replayed);
     open = [...replayed, ...initial.filter((name) => !kept.has(name))];
   }
@@ -232,8 +233,8 @@ export function createToolset({
     await starting;
   }
 
-  function definitions() {
-    return [TOOL_LIST, TOOL_GET, ...open.map((name) => listedForm(byName.get(name)))];
+  function definitions(allowed = () => true) {
+    return [TOOL_LIST, TOOL_GET, ...open.filter(allowed).map((name) => listedForm(byName.get(name)))];
   }
 
   async function allowedNow() {
@@ -245,7 +246,7 @@ export function createToolset({
     }
     const denied = new Set(access.denied);
     const granted = new Set(access.granted);
-    return (name) => (granted.has(name) || access.wildcard === true) && !denied.has(name);
+    return (name) => (!hardAllowlist || granted.has(name) || access.wildcard === true) && !denied.has(name);
   }
 
   async function list(args) {
@@ -323,7 +324,8 @@ export function createToolset({
     /** The tools this server lists now. */
     async listed() {
       await ensureStarted();
-      return definitions();
+      // In strict mode, even tools already opened or replayed must disappear on revocation.
+      return definitions(hardAllowlist ? await allowedNow() : undefined);
     },
     /**
      * Answers a call of the toolset's own tools, or returns undefined for a catalogue tool. `tool_help`, which
@@ -341,7 +343,7 @@ export function createToolset({
       await ensureStarted();
       return [...open];
     },
-    /** Re-check the hard allowlist immediately before executing a catalogue tool. */
+    /** Re-check the live rules immediately before executing a catalogue tool in strict mode. */
     async allowed(name) {
       if (!byName.has(name)) return false;
       const allowed = await allowedNow();
