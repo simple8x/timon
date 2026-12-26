@@ -19,6 +19,7 @@ import { credentialAccountOf } from './backends/host-sign-in.js';
 import { accountConfigDir } from './backends/accounts.js';
 import { probeIdentifiedVersion } from './backends/binary-identity.js';
 import { compareVersions } from './host/cli-version.js';
+import { auditedLocalProbe } from './strict-provider-probes.js';
 import type { ProviderBinaryIdentity } from './backends/provider-declarations.js';
 
 export type PreflightState = 'verified' | 'unavailable' | 'unknown';
@@ -95,14 +96,12 @@ type ProviderDeps = {
 };
 
 function identifyProvider(id: string): ProfileEvidence | null {
-  if (!['codex', 'claude'].includes(baseBackendId(id))) return null;
+  const policy = auditedLocalProbe(baseBackendId(id));
+  if (!policy) return null;
   const entry = activeProfiles().find((row) => row.profile.id === id);
   if (!entry || isRemoteDialect(entry.dialect) || backendTrust(id) === 'third-party'
       || !resolveCapabilities(entry.dialect, entry.profile).timonMcp) return null;
-  // Claude's official manifest currently has no identity query. Its fixed
-  // standard local product/version response is required only in strict mode.
-  const identity = profileDeclarations(id)?.binary?.identity ??
-    (baseBackendId(id) === 'claude' ? { pattern: '^\\d+\\.\\d+\\.\\d+ \\(Claude Code\\)$' } : undefined);
+  const identity = profileDeclarations(id)?.binary?.identity ?? policy.identityFallback;
   if (!identity) return null;
   return { expected: getHost().bin(entry.profile.cmd ?? entry.dialect.defaultCmd), identity, minimum: entry.profile.minCliVersion ?? null };
 }
@@ -111,35 +110,26 @@ function identifyProvider(id: string): ProfileEvidence | null {
  * that opens a session to discover sign-in (e.g. ACP), or a custom profile,
  * receives UNKNOWN. Never run a provider's arbitrary auth hook as a preflight. */
 async function localCredentials(id: string, env: NodeJS.ProcessEnv, scope: ProviderPreflight['scope']): Promise<PreflightState> {
-  const base = baseBackendId(id);
-  if (base !== 'codex' && base !== 'claude') return 'unknown';
-  if (backendTrust(id) === 'third-party') return 'unknown';
+  const policy = auditedLocalProbe(baseBackendId(id));
+  if (!policy || backendTrust(id) === 'third-party') return 'unknown';
   const checker = profileDeclarations(id)?.authStatus;
   if (!checker) return 'unknown';
   const account = credentialAccountOf(id);
   const accountDir = account ? accountConfigDir(account) : null;
   const relevant: Record<string, string> = {};
-  const keys = base === 'codex' ? ['CODEX_API_KEY', 'OPENAI_API_KEY', 'CODEX_AUTH_DIR']
-    : ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR'];
-  for (const key of keys) relevant[key] = env[key] ?? '';
-  // The real Codex launch uses its scratch CODEX_HOME (a link to its selected
-  // account, not an arbitrary saved UI sign-in row). No generic host sign-in
-  // can stand in for a deliberately selected subscription account.
-  if (base === 'codex') {
-    if (scope === 'launch' && env.CODEX_HOME) relevant.CODEX_AUTH_DIR = env.CODEX_HOME;
-    else if (accountDir) relevant.CODEX_AUTH_DIR = accountDir;
-    if (accountDir) relevant.CODEX_API_KEY = relevant.OPENAI_API_KEY = '';
-  } else if (accountDir) {
-    relevant.CLAUDE_CONFIG_DIR = accountDir;
-    relevant.CLAUDE_CODE_OAUTH_TOKEN = relevant.ANTHROPIC_API_KEY = relevant.ANTHROPIC_AUTH_TOKEN = '';
-  }
+  for (const key of [...policy.credentialKeys, policy.credentialDirEnv]) relevant[key] = env[key] ?? '';
+  // A provider may prepare its actual credential directory for this launch.
+  // A separate selected subscription account may not fall back to host keys.
+  const launchDir = scope === 'launch' && policy.launchDirEnv ? env[policy.launchDirEnv] : undefined;
+  const credentialDir = launchDir || accountDir;
+  if (credentialDir) relevant[policy.credentialDirEnv] = credentialDir;
+  if (accountDir) for (const key of policy.credentialKeys) relevant[key] = '';
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const check = Promise.resolve(checker(relevant));
     const status = await Promise.race([check, new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 3_000); })]);
     if (!status) return 'unknown';
-    if (accountDir && base === 'claude' && status.ok && status.path !== join(accountDir, '.credentials.json')) return 'unknown';
-    if (accountDir && base === 'codex' && status.ok && status.source !== 'file') return 'unknown';
+    if (accountDir && status.ok && (status.source !== 'file' || status.path !== join(credentialDir ?? accountDir, policy.accountCredentialFile))) return 'unknown';
     return status.ok ? 'verified' : 'unavailable';
   } catch { return 'unknown'; }
   finally { if (timer) clearTimeout(timer); }

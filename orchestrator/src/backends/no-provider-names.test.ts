@@ -41,6 +41,7 @@ type Exemption = { reason: string; until: string };
 
 /** Paths relative to the repository, `/`-separated; a trailing `/` is a whole folder. */
 const EXEMPT: Record<string, Exemption> = {
+  'orchestrator/src/strict-provider-probes.ts': { reason: 'Strict write preflight permits only reviewed local authStatus callbacks. A provider declaring itself local-only is not evidence that it will not open a session or use credentials online. The fixed reviewed probe registry refuses all unqualified providers; the rest of preflight reads the registry and normal provider declarations.', until: 'a release-vouched, audited local-only probe capability is defined and verified independently of a plugin self-declaration' },
   'orchestrator/src/plugins/policy.ts': { reason: 'E13 — EXEC_DENIED / isSubscriptionCli: a plugin may not run the subscription CLIs for its own account; a denylist read from manifests would shrink when one is missing or altered, so it is written here, fail-closed', until: 'stays (security policy, lists names on purpose)' },
   'app/src/components/brand-mark.tsx': { reason: 'the logo registry: keys are logo names (a brand can outlive or precede a provider), not providers', until: 'stays (logo assets)' },
   'orchestrator/src/read-only-mission.ts': { reason: 'a read-only mission scoped to a few commands is built from one CLI\'s own launch flags and MCP allowlist, so it is offered on that backend only and refused on the others, fail-closed', until: 'a provider capability declares scoped read-only launches' },

@@ -130,3 +130,14 @@ test('official provider declaration, current host pin and actual local credentia
     assert.ok(!JSON.stringify(fresh).includes(env.ANTHROPIC_API_KEY));
   } finally { setConfig(original); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('unsupported providers cannot claim their own local credential preflight', async () => {
+  const { auditedLocalProbe } = await import('./strict-provider-probes.js');
+  assert.equal(auditedLocalProbe('opencode'), null);
+  assert.equal(auditedLocalProbe('any-future-provider'), null);
+  for (const id of ['opencode', 'any-future-provider']) {
+    const result = await inspectStrictProvider({ backend: id, scope: 'launch', env: {} });
+    assert.equal(result.evidence.state, 'unknown');
+    assert.equal(result.evidence.credentials, 'unknown');
+  }
+});
