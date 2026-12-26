@@ -66,6 +66,7 @@ test('a refusal wins over a grant, a wildcard grant opens nothing up front, othe
   const r = await get(missionToken(MISSION));
   assert.equal(r.status, 200);
   assert.deepEqual(r.json.granted, ['kanban_add']);
+  assert.equal(r.json.wildcard, true);
   assert.deepEqual(new Set(r.json.denied as string[]), new Set(['agent_delete', 'mission_spawn']));
 });
 
@@ -73,6 +74,7 @@ test('the CLI\'s daemon token reads any mission', async () => {
   const r = await get({ kind: 'daemon-token', user: null, isSuperadmin: true });
   assert.equal(r.status, 200);
   assert.deepEqual(r.json.granted, ['kanban_add']);
+  assert.equal(r.json.wildcard, true);
 });
 
 test('a refusal of the whole server or of every MCP tool covers every tool of it', () => {
