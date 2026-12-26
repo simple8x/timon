@@ -27,6 +27,7 @@
       "../docs/internal/orchestrator/**/*.test.ts",
       "../packages/plugin-check/src/**/*.test.ts",
       "tests/**/*.test.ts",
+      "bin/**/*.test.mjs",
       "src/**/*.test.ts"
     ]
   },
