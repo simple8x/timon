@@ -176,6 +176,9 @@ rl.on('line', async (line) => {
         if (own.changed) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
         return send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: own.text }] } });
       }
+      if (TOOLSET && !(await TOOLSET.allowed(name))) {
+        throw new Error(`Not allowed for this agent: ${name}. The Timon MCP tool requires an explicit grant.`);
+      }
       const result = COMPACT && name === TOOL_HELP.name ? toolHelp(TOOLS, args.name) : await runTool(name, args, stdioContext(controller?.signal));
       if (controller?.signal.aborted) return;
       return send({
