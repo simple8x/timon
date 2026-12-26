@@ -35,7 +35,7 @@ test('tool_get refuses an ungranted core tool and permits an explicitly granted 
   const set = setup({ granted: ['kanban_get'] });
   await assert.rejects(set.get({ names: ['kanban_mark_as_done'] }), /Not allowed for this agent/);
   const result = await set.get({ names: ['kanban_get'] });
-  assert.match(result.text, /Opened: kanban_get/);
+  assert.match(result.text, /Already open: kanban_get/);
 });
 
 test('a refusal overrides an explicit grant, including for direct calls', async () => {
