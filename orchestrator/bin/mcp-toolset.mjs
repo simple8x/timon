@@ -197,14 +197,14 @@ export function createToolset({
     const denied = new Set(access.denied);
     const granted = new Set(access.granted);
     // Catalogue order, never the order of the rules: two missions of one agent start from the same list.
-    const initial = tools.map((tool) => tool.name).filter((name) => !denied.has(name) && (core.has(name) || granted.has(name)));
+    const initial = tools.map((tool) => tool.name).filter((name) => granted.has(name) && !denied.has(name));
     if (!Array.isArray(saved)) {
       open = initial;
       return;
     }
     // The previous process's list, in its order: what the conversation was shown. A tool refused since, or gone
     // from the catalogue, drops out; the start set the rules give now follows at the end, so nothing it holds is lost.
-    const replayed = [...new Set(saved)].filter((name) => typeof name === 'string' && byName.has(name) && !denied.has(name));
+    const replayed = [...new Set(saved)].filter((name) => typeof name === 'string' && byName.has(name) && granted.has(name) && !denied.has(name));
     const kept = new Set(replayed);
     open = [...replayed, ...initial.filter((name) => !kept.has(name))];
   }
@@ -234,7 +234,8 @@ export function createToolset({
       throw new Error(`Timon could not read this agent's tool rules, so no tool can be opened: ${err?.message ?? err}`);
     }
     const denied = new Set(access.denied);
-    return (name) => !denied.has(name);
+    const granted = new Set(access.granted);
+    return (name) => granted.has(name) && !denied.has(name);
   }
 
   async function list(args) {
@@ -329,6 +330,12 @@ export function createToolset({
     async openNames() {
       await ensureStarted();
       return [...open];
+    },
+    /** Re-check the hard allowlist immediately before executing a catalogue tool. */
+    async allowed(name) {
+      if (!byName.has(name)) return false;
+      const allowed = await allowedNow();
+      return allowed(name);
     },
   };
 }
