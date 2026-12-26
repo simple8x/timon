@@ -48,3 +48,9 @@ test('unreadable ruleset fails closed for both listing and execution', async () 
   await assert.rejects(gate.listed(), /daemon unavailable/);
   await assert.rejects(gate.allowed('read_item'), /daemon unavailable/);
 });
+
+test('a malformed strict ruleset cannot turn a missing deny list into wildcard authorization', async () => {
+  const gate = createHardAllowlist({ tools, readAccess: async () => ({ granted: [], wildcard: true }) });
+  await assert.rejects(gate.listed(), /Invalid Timon MCP tool rules/);
+  await assert.rejects(gate.allowed('delete_item'), /Invalid Timon MCP tool rules/);
+});

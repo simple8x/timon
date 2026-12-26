@@ -20,6 +20,7 @@ import { isUserGrant, type McpGrant } from './auth.js';
 import { loadMcpCatalog, type McpCatalog, type McpToolDef, type McpToolEnv } from './catalog.js';
 import { revalidateOAuthGrant } from './oauth-store.js';
 import { revalidateRemoteMcpGrant, scopeAllows, type RemoteMcpGrant } from './tokens.js';
+import { strictTimonEnabled, timonToolAccess, timonToolPermitted, type TimonToolAccess } from '../mcp-tool-access.js';
 
 /** Newest first; the first one is offered when the client asks for another. */
 export const REMOTE_MCP_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26'] as const;
@@ -66,6 +67,15 @@ export const MISSION_ONLY_TOOLS: ReadonlySet<string> = new Set([
 /** Whether a grant may see and call a tool of the catalog. */
 function grantAllows(grant: McpGrant, tool: string): boolean {
   return isUserGrant(grant) ? !MISSION_ONLY_TOOLS.has(tool) : scopeAllows(grant.scopes, tool);
+}
+
+/** A mission's remote token scope is an additional restriction, not a way to
+ * widen strict Timon permissions. A person's independent OAuth grant is not a
+ * mission grant and retains its existing authorization contract. */
+async function strictRemoteAccess(grant: McpGrant): Promise<TimonToolAccess | null> {
+  return strictTimonEnabled() && !isUserGrant(grant)
+    ? timonToolAccess(grant.missionId, grant.agentName)
+    : null;
 }
 
 function revalidate(grant: McpGrant): McpGrant | undefined {
@@ -171,7 +181,15 @@ export async function handleRemoteMcpMessage(msg: unknown, grant: McpGrant): Pro
       return { jsonrpc: '2.0', id, result: {} };
     case 'tools/list': {
       const catalog = await loadMcpCatalog();
-      const tools: McpToolDef[] = catalog.TOOLS.filter((t) => grantAllows(grant, t.name));
+      const live = strictTimonEnabled() && !isUserGrant(grant) ? revalidate(grant) : grant;
+      if (!live) return failure(id, UNAUTHORIZED, 'unauthorized');
+      let access: TimonToolAccess | null;
+      try { access = await strictRemoteAccess(live); }
+      catch { return failure(id, UNAUTHORIZED, 'mission tool rules unavailable'); }
+      const current = access ? revalidate(live) : live;
+      if (!current) return failure(id, UNAUTHORIZED, 'unauthorized');
+      const tools: McpToolDef[] = catalog.TOOLS.filter((t) => grantAllows(current, t.name)
+        && (!access || timonToolPermitted(access, t.name)));
       return { jsonrpc: '2.0', id, result: { tools } };
     }
     case 'tools/call': {
@@ -188,7 +206,15 @@ export async function handleRemoteMcpMessage(msg: unknown, grant: McpGrant): Pro
       const live = revalidate(grant);
       if (!live) return failure(id, UNAUTHORIZED, 'unauthorized');
       if (!grantAllows(live, name)) return failure(id, INVALID_PARAMS, `tool \`${name}\` is outside this token's scopes`);
-      const result = await callTool(catalog, live, name, args);
+      let access: TimonToolAccess | null;
+      try { access = await strictRemoteAccess(live); }
+      catch { return failure(id, UNAUTHORIZED, 'mission tool rules unavailable'); }
+      if (access && !timonToolPermitted(access, name)) return failure(id, UNAUTHORIZED, 'tool denied by mission rules');
+      // Strict rule resolution awaits the catalogue. Revalidate again before
+      // minting the delegate, so that a token revoked meanwhile is not revived.
+      const current = access ? revalidate(live) : live;
+      if (!current || !grantAllows(current, name)) return failure(id, UNAUTHORIZED, 'unauthorized');
+      const result = await callTool(catalog, current, name, args);
       if (result === undefined) return failure(id, UNAUTHORIZED, 'unauthorized');
       return { jsonrpc: '2.0', id, result };
     }

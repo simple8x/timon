@@ -333,6 +333,7 @@ import {
   canonicalAgentName,
   findAgentFolder,
   loadConfig,
+  loadStrictToolRulesConfig,
   loadListedAgentConfig,
   missionModel,
   configuredAgentCwd,
@@ -1682,9 +1683,17 @@ function missionGrants(agentName: string, cfg: AgentConfig, forcedSkills: string
  * Read at each request, so an edit of the agent's rules holds from its next
  * call.
  */
-export function missionToolRules(missionId: string, agentName: string): AgentToolRules {
-  const cfg = loadConfig(agentName);
+export function missionToolRules(missionId: string, agentName: string, strict = false): AgentToolRules {
+  const cfg = strict ? loadStrictToolRulesConfig(agentName) : loadConfig(agentName);
   const row = dbApi.getMission(missionId);
+  if (strict && (!row || row.agent_name !== agentName)) throw new Error('Invalid mission tool rules identity');
+  // A corrupt persisted grant list is not evidence of authorization. Keep the
+  // tolerant legacy path for existing provider permission rules.
+  if (strict) for (const encoded of [row?.extra_skills, row?.extra_allowed_tools]) {
+    if (encoded == null) continue;
+    const rules: unknown = JSON.parse(encoded);
+    if (!Array.isArray(rules) || rules.some((rule) => typeof rule !== 'string')) throw new Error('Invalid mission tool grants');
+  }
   if (row?.cwd_override) cfg.cwd = row.cwd_override;
   const grants = missionGrants(agentName, cfg, parseExtraSkills(row?.extra_skills), row?.extra_allowed_tools);
   // The Google tools above the granted level, as a spawn hides them from a CLI: an ACP agent is told of

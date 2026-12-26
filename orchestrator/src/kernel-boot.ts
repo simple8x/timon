@@ -50,6 +50,7 @@ import { createDataUpdate, ensureUpdateToken, mountDataUpdateRoutes } from './da
 import { packagedDaemon, timonVersion } from './data-version.js';
 import { activeModuleIds, setPackagedStates } from './kernel/module-state.js';
 import { createBodyParser } from './kernel/body-parser.js';
+import { createStrictTimonEffectGate } from './mcp-strict-effects.js';
 import { createRequestObserver } from './kernel/request-observer.js';
 import { Context } from '@deepseek-ai/cordis';
 import Loader from '@deepseek-ai/cordis-plugin-loader';
@@ -236,6 +237,8 @@ export async function boot(opts: { listen?: boolean; catalog?: readonly ModuleDe
   // 25 MB: room for a few base64 screenshots pasted in the same turn. Same as
   // the historical boot.
   app.use(createBodyParser());
+  // Strict Timon effects are checked before any product/plugin route can mutate state.
+  app.use(createStrictTimonEffectGate());
 
   // Bundled modules can start the dispatcher during activation, before the provider loader runs.
   expectProviders();

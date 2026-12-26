@@ -336,6 +336,22 @@ export function loadConfig(agentName: string): AgentConfig {
   return loadListedAgentConfig(canonicalAgentName(agentName));
 }
 
+/** Strict MCP decisions must not substitute an empty config for an unreadable
+ * one: a mission or skill grant could then survive the missing deny list. Read
+ * the file itself every time, without the tolerant stat/cache fallback. */
+export function loadStrictToolRulesConfig(agentName: string): AgentConfig {
+  const value: unknown = JSON.parse(readFileSync(agentConfig(canonicalAgentName(agentName)), 'utf8'));
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid agent tool rules config');
+  const cfg = value as Record<string, unknown>;
+  for (const key of ['allowed_tools', 'disallowed_tools']) {
+    const rules = cfg[key];
+    if (rules !== undefined && (!Array.isArray(rules) || rules.some((rule) => typeof rule !== 'string'))) {
+      throw new Error('Invalid agent tool rules config');
+    }
+  }
+  return cfg as AgentConfig;
+}
+
 /**
  * The text of each config file, reused while nothing about the file moved. On
  * Windows, opening and reading a small file costs ~0.7 ms and a stat ~0.03 ms:

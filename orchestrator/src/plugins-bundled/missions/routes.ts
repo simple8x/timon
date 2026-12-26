@@ -74,7 +74,7 @@ import type { PromptPresentation } from '../../prompt-presentation.js';
 import { servedIconUrl } from '../../uploads.js';
 import { TitleModelBodySchema, effectiveTitleModel, instanceTitleModel, parseTitleModelChoice, serializeTitleModelChoice, titleBackends, titleChoiceRefusal } from '../../mission-title-model.js';
 import { apiError } from '../../api-error.js';
-import { timonToolAccess } from '../../mcp-tool-access.js';
+import { strictTimonEnabled, timonToolAccess } from '../../mcp-tool-access.js';
 import { MAX_TOOLSET_NAMES, McpToolsetBodySchema, readMissionToolset, writeMissionToolset } from '../../mcp-toolset-store.js';
 import { launchErrorStatus, missionLaunchErrorBody } from '../../resources.js';
 import { findReplyTarget, messageTextOf, resolveReplyTo } from '../../reply-to.js';
@@ -2118,7 +2118,7 @@ export function registerRoutes(
       return;
     }
     try {
-      res.json({ ok: true, ...(await timonToolAccess(owned.id, agent)) });
+      res.json({ ok: true, strict: strictTimonEnabled(), ...(await timonToolAccess(owned.id, agent)) });
     } catch {
       res.status(500).json(apiError('tool_rules_unreadable', 'the agent\'s tool rules cannot be read'));
     }

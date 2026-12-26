@@ -10,7 +10,7 @@
  */
 import { z } from 'zod';
 import { dbApi } from './db.js';
-import { timonToolAccess } from './mcp-tool-access.js';
+import { strictTimonEnabled, timonToolAccess, timonToolPermitted } from './mcp-tool-access.js';
 import { loadMcpCatalog } from './remote-mcp/catalog.js';
 
 /** Room for the catalogue to grow (about 160 tools), far below anything that weighs on the database. */
@@ -46,9 +46,9 @@ export async function writeMissionToolset(missionId: string, agentName: string, 
     const listed = unknown.slice(0, 5).join(', ');
     return { code: 'unknown_tool', message: `not a tool of the timon server: ${listed}`, names: listed };
   }
-  const { denied } = await timonToolAccess(missionId, agentName);
-  const refused = new Set(denied);
-  const blocked = names.filter((name) => refused.has(name));
+  const access = await timonToolAccess(missionId, agentName);
+  const refused = new Set(access.denied);
+  const blocked = names.filter((name) => refused.has(name) || (strictTimonEnabled() && !timonToolPermitted(access, name)));
   if (blocked.length) {
     const listed = blocked.slice(0, 5).join(', ');
     return { code: 'tool_denied', message: `not allowed for this agent: ${listed}`, names: listed };

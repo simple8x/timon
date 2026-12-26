@@ -23,9 +23,20 @@ export type TimonToolAccess = {
   readonly wildcard: boolean;
 };
 
-/** Throws when the agent's config cannot be read: the caller then opens nothing (fail closed). */
+/** The daemon owns this opt-in as well as the provider's stdio process. It must
+ * not depend on the environment or headers a mission supplies to a tool call. */
+export function strictTimonEnabled(): boolean {
+  return process.env.TIMON_MCP_HARD_ALLOWLIST === '1';
+}
+
+/** Callers first establish that the requested name belongs to the catalogue. */
+export function timonToolPermitted(access: TimonToolAccess, name: string): boolean {
+  return !access.denied.includes(name) && (access.wildcard || access.granted.includes(name));
+}
+
+/** Strict calls throw on unreadable/malformed source rules, not just a malformed REST response. */
 export async function timonToolAccess(missionId: string, agentName: string): Promise<TimonToolAccess> {
-  const rules = missionToolRules(missionId, agentName);
+  const rules = missionToolRules(missionId, agentName, strictTimonEnabled());
   const { TOOLS } = await loadMcpCatalog();
   const names = TOOLS.map((tool) => tool.name);
   const denied = names.filter((name) => mcpToolDenied(rules.disallowed, TIMON_SERVER, name));

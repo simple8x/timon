@@ -74,3 +74,21 @@ test('daemon wildcard grants survive the MCP response adapter', () => {
   });
   assert.equal(normalizeToolAccess({ granted: [], denied: [] }).wildcard, false);
 });
+
+test('a malformed strict ruleset fails closed even when passed directly to the core helper', async () => {
+  const set = createToolset({ tools, profile: 'chat', table: {}, hardAllowlist: true,
+    readAccess: async () => ({ granted: [], wildcard: true }) });
+  await assert.rejects(set.listed(), /Invalid Timon MCP tool rules/);
+  await assert.rejects(set.allowed('agent_delete'), /Invalid Timon MCP tool rules/);
+});
+
+test('opening a new strict grant saves only still-authorized names', async () => {
+  let access = { granted: [], denied: [], wildcard: true };
+  const saved = [];
+  const set = createToolset({ tools, profile: 'chat', table: {}, hardAllowlist: true,
+    readAccess: async () => access, save: async (names) => saved.push(names) });
+  await set.listed();
+  access = { granted: ['agent_delete'], denied: [], wildcard: false };
+  await set.get({ names: ['agent_delete'] });
+  assert.deepEqual(saved, [['agent_delete']]);
+});

@@ -73,7 +73,7 @@ import readline from 'node:readline';
 import { TOOLS, runTool, stdioContext, TextResult } from './timon-mcp-catalog.mjs';
 import { compactRequested, compactTool, compactTools, TIMON_COMPACT, TOOL_HELP, toolHelp } from './mcp-compact.mjs';
 import { createToolset, familiesRequested, normalizeToolAccess, toolsetRequested } from './mcp-toolset.mjs';
-import { createHardAllowlist } from './mcp-hard-allowlist.mjs';
+import { assertStrictToolAccess, createHardAllowlist } from './mcp-hard-allowlist.mjs';
 
 // A CLI with a small budget of tool schemas gets every tool in short (`mcp-compact.mjs`), plus `tool_help`.
 const COMPACT = compactRequested();
@@ -125,11 +125,9 @@ async function readToolAccess() {
   const answer = await missionCall('GET', 'tool-rules');
   // Tolerant normalization is retained for legacy daemons, but a malformed strict
   // ruleset must never turn a missing deny list into an unrestricted wildcard.
-  if (STRICT && (!answer || answer.ok === false
-    || !Array.isArray(answer.granted) || !answer.granted.every((name) => typeof name === 'string')
-    || !Array.isArray(answer.denied) || !answer.denied.every((name) => typeof name === 'string')
-    || (answer.wildcard !== undefined && typeof answer.wildcard !== 'boolean'))) {
-    throw new Error('Invalid Timon MCP tool rules');
+  if (STRICT) {
+    if (!answer || answer.ok !== true || answer.strict !== true) throw new Error('Invalid Timon MCP tool rules');
+    assertStrictToolAccess(answer);
   }
   return normalizeToolAccess(answer);
 }

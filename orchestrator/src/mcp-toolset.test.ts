@@ -353,7 +353,7 @@ async function standInDaemon(access: Access | (() => unknown), toolsetRoute: 'st
     if (req.url === '/api/missions/m-toolset/tool-rules') {
       const rules = typeof access === 'function' ? access() : access;
       if (rules === null) return answer(503, { error: 'rules unavailable' });
-      return answer(200, { ok: true, ...(rules as object) });
+      return answer(200, { ok: true, strict: true, ...(rules as object) });
     }
     if (req.url === '/api/tasks/strict-test' && req.method === 'GET') {
       return answer(200, { task: { id: 'strict-test', title: 'mock task' } });
@@ -552,14 +552,15 @@ for (const profile of ['full', 'task', 'local'] as const) {
         { id: 6, method: 'tools/call', params: read },
         { id: 7, method: 'tools/call', params: read, before: () => { rules = { granted: [], wildcard: true }; } },
         { id: 8, method: 'tools/call', params: read, before: () => { rules = null; } },
-        { id: 9, method: 'tools/list' },
+        { id: 10, method: 'tools/call', params: read, before: () => { rules = { granted: [], denied: [], wildcard: true, strict: false }; } },
+        { id: 9, method: 'tools/list', before: () => { rules = null; } },
       ]);
       const byId = (id: number) => msgs.find((msg) => msg.id === id)!;
       const meta = profile === 'full' ? [] : ['tool_list', 'tool_get'];
       assert.deepEqual(names(byId(1).result?.tools ?? []), [...meta, 'kanban_get']);
       assert.equal(byId(2).result?.isError, undefined);
       assert.equal(JSON.parse(byId(2).result?.content?.[0]?.text ?? '{}').id, 'strict-test');
-      for (const id of [3, ...(profile === 'full' ? [] : [4]), 6, 7, 8]) {
+      for (const id of [3, ...(profile === 'full' ? [] : [4]), 6, 7, 8, 10]) {
         assert.equal(byId(id).result?.isError, true, `request ${id} denied`);
       }
       assert.deepEqual(names(byId(5).result?.tools ?? []), meta, 'revoked tools are no longer listed');

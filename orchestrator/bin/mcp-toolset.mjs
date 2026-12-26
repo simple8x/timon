@@ -22,6 +22,8 @@
  * same order, before anything else. A new mission has no list and starts from the core.
  */
 
+import { assertStrictToolAccess } from './mcp-hard-allowlist.mjs';
+
 /** The variable the daemon sets on the `timon` server (`providerMcpPlan`): `task`, `chat`, or absent. */
 export const TOOLSET_ENV = 'TIMON_MCP_TOOLSET';
 
@@ -194,9 +196,14 @@ export function createToolset({
   /** Saves run one after the other, so that a slow one never lands over a longer list. */
   let saving = Promise.resolve();
 
+  async function currentAccess() {
+    const access = await readAccess();
+    return hardAllowlist ? assertStrictToolAccess(access) : access;
+  }
+
   async function start() {
     const [access, saved] = await Promise.all([
-      readAccess().catch((err) => {
+      currentAccess().catch((err) => {
         process.stderr.write(`[timon-mcp] toolset: the agent's tool rules could not be read, ${hardAllowlist ? 'no tools granted' : 'core only'}: ${err?.message ?? err}\n`);
         return { granted: [], denied: [] };
       }),
@@ -220,8 +227,8 @@ export function createToolset({
     open = [...replayed, ...initial.filter((name) => !kept.has(name))];
   }
 
-  function persist() {
-    const names = [...open];
+  function persist(allowed) {
+    const names = hardAllowlist ? open.filter(allowed) : [...open];
     saving = saving.then(() => save(names)).catch((err) => {
       process.stderr.write(`[timon-mcp] toolset: the opened tools could not be saved, a later process may not list them: ${err?.message ?? err}\n`);
     });
@@ -240,7 +247,7 @@ export function createToolset({
   async function allowedNow() {
     let access;
     try {
-      access = await readAccess();
+      access = await currentAccess();
     } catch (err) {
       throw new Error(`Timon could not read this agent's tool rules, so no tool can be opened: ${err?.message ?? err}`);
     }
@@ -306,7 +313,7 @@ export function createToolset({
     const opened = names.filter((name) => byName.has(name) && !listed.has(name));
     open.push(...opened);
     // Saved before answering: the CLI may reap this process right after, and the next one must list them too.
-    if (opened.length) await persist();
+    if (opened.length) await persist(allowed);
     const help = names.map((name) => {
       const tool = name === TOOL_LIST.name ? TOOL_LIST : name === TOOL_GET.name ? TOOL_GET : byName.get(name);
       return `## ${tool.name}\n${tool.description}\nInput schema: ${JSON.stringify(tool.inputSchema)}`;

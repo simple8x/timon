@@ -14,6 +14,29 @@ Whatever backend an agent runs on, Timon hands it its built-in MCP servers. You 
 
 They do not appear in the list of the agent editor's **MCP** tab, which only holds the servers you added: the tab shows them on a separate, read-only line. Nothing you select there, and no MCP override on a Kanban task or a mission (`extra_mcp_servers`, an empty list included), removes them. What an agent may do with some `timon` tools (creating agents or projects, declaring MCP servers) depends on the permissions of the account it acts for, set in **Settings → Users**, not on the agent's MCP servers.
 
+## Experimental hard allowlist for Timon's own tools (operator opt-in)
+
+Set `TIMON_MCP_HARD_ALLOWLIST=1` in the **daemon's own service environment** before launching missions, not only in an agent's shell. Leave it unset to retain the normal permission model. The daemon supplies the same flag to its full and core `timon` catalogues; a strict client refuses a server that does not confirm the strict rule protocol. Configure explicit `allowed_tools` grants (for example, `mcp__timon__kanban_get`), or a server-wide grant (`mcp__timon__*`) minus explicit `disallowed_tools`. The core, previously opened tools, and a list cached by the CLI are not grants. A missing, unreadable or malformed agent config or mission grant list refuses strict calls; the rules are read again before the next call. A remote **mission** MCP token must satisfy both its own scopes and the mission's strict rules. The separate OAuth grant of a person retains its own rules.
+
+The strict daemon also checks the following direct REST routes before the original handlers, using the authenticated mission token rather than a client-supplied identity. Anonymous access to these covered routes is refused even on the loopback. Operator/person credentials retain their existing authorization; do not make them available to a mission. All original route permission and ownership checks still apply:
+
+| Direct REST route(s) | Required tool grant |
+| --- | --- |
+| `GET /api/agents`; `DELETE /api/agents/:name` | `agent_list`; `agent_delete` |
+| `POST /api/missions`, `/api/missions/delegate` | `mission_spawn` |
+| `POST /api/agents/:id/send`, `/api/missions/:id/steer` | `mission_send`; `mission_steer` |
+| `DELETE /api/missions/:id`, `POST /api/missions/:id/interrupt` | `mission_kill` |
+| `POST /api/stop`, `/api/missions/:id/permission-mode`, `/api/missions/:id/messages` | `stop_scope`; `mission_permission_mode_set`; `chat_post_message` |
+| `POST /api/messages` | `agent_send_message`, or `agent_reply` for a response with a reply reference (the handler still validates the participants) |
+| `POST /api/tasks`; `PUT /api/tasks/:id`; `DELETE /api/tasks/:id` | `kanban_add`; `kanban_update` (also the matching close grant when setting DONE or BLOCKED); `kanban_delete` |
+| `POST /api/tasks/close`, `/api/tasks/:id/mark-merged`, `/api/tasks/:id/merged-sha` | `kanban_mark_as_done` or `kanban_mark_as_failed` according to the close outcome; `kanban_mark_as_done` for either merge-recording route |
+| `POST /api/tasks/:id/retry`, `/api/tasks/:id/attach-series` | `kanban_retry`; `kanban_attach_series` |
+| `POST` and `DELETE /api/tasks/:id/worktree`, `POST /api/tasks/:id/worktree/detach` | `worktree_create`; `worktree_dispose` for deletion or detachment |
+| `POST /api/tasks/:id/pull-request`, `/api/series/:id/pull-request`; their `/reconcile` versions and `/api/kanban/landings/:id/reconcile`; `/api/kanban/landings/:id/land` | `pr_open`; `pr_reconcile`; `pr_land` |
+| `POST /api/memory/rules`; `DELETE /api/memory/rules/:id` | `memory_rule_add`; `memory_rule_rm` |
+
+**This is not an agent sandbox or universal effect-authorization layer.** It gates the full/core `timon` MCP transport, remote mission MCP calls and the exact REST routes above. Other REST routes (including configuration, other task/project/workflow mutations, and other reads), native shell/files/Git/network tools, user-installed MCP servers, forms, browser and computer use retain their separate existing policies. Some authorized operations can have overlapping effects. Do not treat this feature as sufficient isolation for an untrusted coding agent or grant it writable production/release credentials. A revoked grant stops the next checked call; this is not an atomic rollback or cancellation of an already authorized in-flight operation. Use host isolation and least-privilege credentials as independent controls.
+
 ## When an agent asks you
 
 An agent acts by default: it does what its permission mode and your request allow, then reports. It asks you a `question` only for a product or design choice you have not settled, or before a public or irreversible gesture (a push, a publication, a message sent, a deletion) you have not already agreed to in the conversation or the project's instructions; never to confirm what you just asked for, and never for a tool's permission, which its permission mode decides. A Kanban task, a routine or a mission another agent started never asks you: its doubts go to the agent that started it.
