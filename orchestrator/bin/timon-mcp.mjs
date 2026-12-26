@@ -72,7 +72,7 @@
 import readline from 'node:readline';
 import { TOOLS, runTool, stdioContext, TextResult } from './timon-mcp-catalog.mjs';
 import { compactRequested, compactTool, compactTools, TIMON_COMPACT, TOOL_HELP, toolHelp } from './mcp-compact.mjs';
-import { createToolset, familiesRequested, toolsetRequested } from './mcp-toolset.mjs';
+import { createToolset, familiesRequested, normalizeToolAccess, toolsetRequested } from './mcp-toolset.mjs';
 
 // A CLI with a small budget of tool schemas gets every tool in short (`mcp-compact.mjs`), plus `tool_help`.
 const COMPACT = compactRequested();
@@ -116,7 +116,7 @@ const stringsOf = (value) => (Array.isArray(value) ? value.filter((name) => type
 /** Which tools this mission may use, as the daemon judges its calls (`GET /api/missions/:id/tool-rules`). */
 async function readToolAccess() {
   const answer = await missionCall('GET', 'tool-rules');
-  return { granted: stringsOf(answer?.granted), denied: stringsOf(answer?.denied) };
+  return normalizeToolAccess(answer);
 }
 
 /** The list a previous process of this mission left (`GET /api/missions/:id/mcp-toolset`), null for none. */
