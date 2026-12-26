@@ -55,8 +55,10 @@ test('an unreadable live ruleset fails closed for direct execution checks', asyn
 
 test('an explicit wildcard grant authorizes tools without listing the whole catalogue initially', async () => {
   const set = setup({ wildcard: true });
-  assert.deepEqual((await set.listed()).map((tool) => tool.name), ['tool_list', 'tool_get', 'kanban_mark_as_done', 'kanban_get', 'agent_delete']);
+  assert.deepEqual((await set.listed()).map((tool) => tool.name), ['tool_list', 'tool_get', 'kanban_mark_as_done', 'kanban_get']);
   assert.equal(await set.allowed('agent_delete'), true);
+  await set.get({ names: ['agent_delete'] });
+  assert.deepEqual((await set.listed()).map((tool) => tool.name), ['tool_list', 'tool_get', 'kanban_mark_as_done', 'kanban_get', 'agent_delete']);
 });
 
 test('daemon wildcard grants survive the MCP response adapter', () => {
