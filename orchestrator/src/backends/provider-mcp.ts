@@ -110,8 +110,17 @@ function withCompactCatalog(server: ProviderMcpServer): ProviderMcpServer {
  */
 export const MCP_TOOLSET_ENV = 'TIMON_MCP_TOOLSET';
 
+/** Opt-in hard enforcement for the full `timon` catalogue; absent keeps legacy provider behaviour. */
+export const MCP_HARD_ALLOWLIST_ENV = 'TIMON_MCP_HARD_ALLOWLIST';
+
 /** Read by the same server for the `local` profile: the families of tools listed from the start, comma separated. */
 export const MCP_LOCAL_FAMILIES_ENV = 'TIMON_MCP_LOCAL_FAMILIES';
+
+function withHardAllowlist(server: ProviderMcpServer): ProviderMcpServer {
+  return server.type === 'stdio' && server.role === 'timon'
+    ? { ...server, env: { ...server.env, [MCP_HARD_ALLOWLIST_ENV]: '1' } }
+    : server;
+}
 
 function withCoreToolset(server: ProviderMcpServer, profile: 'task' | 'chat' | 'local', families: readonly string[]): ProviderMcpServer {
   return server.type === 'stdio' && server.role === 'timon'
@@ -231,6 +240,10 @@ export async function providerMcpPlan(input: {
   }
 
   let planned: ProviderMcpServer[] = input.options?.compactCatalog === true ? servers.map(withCompactCatalog) : servers;
+  // The opt-in applies to the full catalogue only; core mode already has its own per-call hard gate.
+  if (process.env[MCP_HARD_ALLOWLIST_ENV] === '1' && input.options?.toolset !== 'core') {
+    planned = planned.map(withHardAllowlist);
+  }
   if (input.options?.toolset === 'core') {
     // A bare agent is a local model's: the smallest list, the rest opened by `tool_get`.
     const profile = bareAgent ? 'local' : missionRunsTask(spawn.missionId) ? 'task' : 'chat';
