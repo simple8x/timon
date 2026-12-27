@@ -113,7 +113,11 @@ test('excluded_mcp_servers wins over the global scope', async () => {
 });
 
 test('a task list of the dispatcher replaces the agent\'s own servers, not what every agent gets', async () => {
-  const dispatched = { channel: 'dispatcher', meta: { task_id: randomUUID() } };
+  // A real dispatch has a task row. Without one, an unknown lineage must
+  // not authorize paid inference.
+  const taskId = randomUUID();
+  dbApi.createTask(taskId, 'MCP dispatcher fixture', LATER, { type: 'chore' });
+  const dispatched = { channel: 'dispatcher', meta: { task_id: taskId } };
   assert.deepEqual(await launched(LATER, dispatched, ['listed-server']), ['listed-server', 'shared-server']);
   assert.deepEqual(await launched(LATER, dispatched, []), ['shared-server']);
   assert.deepEqual(await launched(REFUSING, dispatched, ['listed-server']), ['listed-server']);

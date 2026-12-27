@@ -154,10 +154,21 @@ test('a sequential pilot is fenced with its own series folder before asking for 
 });
 
 test('a Kanban task mission gets no series folder, neither granted nor created', async () => {
+  // The dispatcher supplies a durable task id. An absent task is an unknown
+  // lineage, so the free-only gate correctly refuses a paid launch.
+  const { dbApi } = await import('./db.js');
+  dbApi.createTask('fence-task', 'fence-task', 'fence.witness', { type: 'chore' });
   const run = await launch('fence.witness', { channel: 'dispatcher', meta: { task_id: 'fence-task' } });
   const own = join(REAL_HOME, 'series-worktrees', run.missionId);
   assert.ok(!run.policy.rw.includes(own) && !run.policy.ro.includes(own));
   assert.ok(!existsSync(own), 'no empty folder left behind per task mission');
+});
+
+test('a dispatcher task with missing durable lineage cannot start a paid mission', async () => {
+  const { dbApi } = await import('./db.js');
+  assert.equal(dbApi.getTask('nonexistent-fence-task'), undefined);
+  await assert.rejects(launch('fence.witness', { channel: 'dispatcher',
+    meta: { task_id: 'nonexistent-fence-task' } }), /free-only/);
 });
 
 test('a Kanban task mission reads its task\'s attachments, never another task\'s', async () => {
