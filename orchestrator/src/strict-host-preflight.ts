@@ -11,7 +11,7 @@ import { config } from './config/load.js';
 import { hostFenceStatus, MissionPreflightRefusedError, type MissionFenceOutcome } from './resources.js';
 import { confinementGuaranteeProblem } from './account-confinement.js';
 import { strictTimonEnabled } from './mcp-strict-mode.js';
-import { activeProfiles, backendTrust, installedProfiles, profileDeclarations } from './backends/registry.js';
+import { activeProfiles, backendTrust, installedProfiles, isFileProfile, profileDeclarations, type ResolvedProfile } from './backends/registry.js';
 import { isRemoteDialect } from './backends/types.js';
 import { resolveCapabilities } from './backends/capabilities.js';
 import { baseBackendId } from './backends/instance-id.js';
@@ -19,7 +19,8 @@ import { credentialAccountOf } from './backends/host-sign-in.js';
 import { accountConfigDir } from './backends/accounts.js';
 import { probeIdentifiedVersion } from './backends/binary-identity.js';
 import { compareVersions } from './host/cli-version.js';
-import { auditedLocalProbe } from './strict-provider-probes.js';
+import { auditedLocalProbe, codexResponsesProbe, familyDialect, responsesBinaryProfile, type LocalProbePolicy } from './strict-provider-probes.js';
+import { auditedEndpoint, type CodexProviderConfig, type StrictRouteFamily } from './strict-route.js';
 import type { ProviderBinaryIdentity } from './backends/provider-declarations.js';
 
 export type PreflightState = 'verified' | 'unavailable' | 'unknown';
@@ -86,7 +87,10 @@ export function requireStrictFence(outcome: MissionFenceOutcome | null): void {
   }
 }
 
-type ProfileEvidence = { expected: string; identity: ProviderBinaryIdentity; minimum: string | null };
+type ProfileEvidence = {
+  expected: string; identity: ProviderBinaryIdentity; minimum: string | null;
+  family?: StrictRouteFamily; qualified?: readonly string[] | null; provider?: CodexProviderConfig | null;
+};
 type ProviderInputs = { backend: string; program?: string; env: NodeJS.ProcessEnv; scope: ProviderPreflight['scope'] };
 type ProviderDeps = {
   identify: (backend: string) => ProfileEvidence | null;
@@ -95,23 +99,70 @@ type ProviderDeps = {
   credentials: (backend: string, env: NodeJS.ProcessEnv, scope: ProviderPreflight['scope']) => Promise<PreflightState>;
 };
 
+/** R1 (strict-route.ts): the family comes from release-vouched data. A product
+ * profile is matched by its id AND dialect, and only without a provider table
+ * of its own; a user's file profile qualifies only as a codex Responses profile
+ * on an audited endpoint. Everything else is UNKNOWN. */
+function strictProbeForProfile(id: string, entry: ResolvedProfile): LocalProbePolicy | null {
+  const file = isFileProfile(entry.profile.id);
+  const policy = file
+    ? (auditedEndpoint(entry.profile.providerConfig) ? codexResponsesProbe() : null)
+    : (entry.profile.providerConfig || entry.profile.custom ? null : auditedLocalProbe(baseBackendId(id)));
+  return policy && familyDialect(policy.family) === entry.profile.dialect ? policy : null;
+}
+
+function minimumOf(policy: LocalProbePolicy, entry: ResolvedProfile): string | null | undefined {
+  if (policy.family !== 'codex-responses') return entry.profile.minCliVersion ?? null;
+  // A file profile picks no binary: it runs the product codex, under the product's floor.
+  const productId = responsesBinaryProfile();
+  const product = activeProfiles().find((row) => row.profile.id === productId && !isFileProfile(row.profile.id));
+  return product ? product.profile.minCliVersion ?? null : undefined;
+}
+
 function identifyProvider(id: string): ProfileEvidence | null {
-  const policy = auditedLocalProbe(baseBackendId(id));
-  if (!policy) return null;
   const entry = activeProfiles().find((row) => row.profile.id === id);
   if (!entry || isRemoteDialect(entry.dialect) || backendTrust(id) === 'third-party'
       || !resolveCapabilities(entry.dialect, entry.profile).timonMcp) return null;
+  const policy = strictProbeForProfile(id, entry);
+  if (!policy) return null;
   const identity = profileDeclarations(id)?.binary?.identity ?? policy.identityFallback;
-  if (!identity) return null;
-  return { expected: getHost().bin(entry.profile.cmd ?? entry.dialect.defaultCmd), identity, minimum: entry.profile.minCliVersion ?? null };
+  const minimum = minimumOf(policy, entry);
+  if (!identity || minimum === undefined) return null;
+  return { expected: getHost().bin(entry.profile.cmd ?? entry.dialect.defaultCmd), identity, minimum,
+    family: policy.family, qualified: policy.qualifiedVersions ?? null, provider: entry.profile.providerConfig ?? null };
+}
+
+/** What the launch binds its route to (strict-route.ts), or null when unqualified. */
+export function strictRouteBinding(id: string): { family: StrictRouteFamily; provider: CodexProviderConfig | null } | null {
+  try {
+    const found = identifyProvider(id);
+    return found?.family ? { family: found.family, provider: found.provider ?? null } : null;
+  } catch { return null; }
+}
+
+/** The route's credential (strict-route.ts R2), present in the launch's own
+ * environment. Only a launch has that environment; diagnostics get UNKNOWN. */
+function routeCredentials(id: string, env: NodeJS.ProcessEnv, scope: ProviderPreflight['scope']): PreflightState {
+  if (scope !== 'launch') return 'unknown';
+  const bound = strictRouteBinding(id);
+  if (bound?.family === 'opencode-anonymous-free') {
+    const stray = Object.keys(env).some((key) => key.startsWith('OPENCODE_') && /KEY|TOKEN|PASSWORD|SECRET/.test(key) && env[key]);
+    return env.OPENCODE_AUTH_CONTENT === '{}' && !stray && !!env.XDG_DATA_HOME ? 'verified' : 'unavailable';
+  }
+  if (bound?.family === 'codex-responses' && bound.provider) {
+    return env[bound.provider.envKey] && !env.OPENAI_API_KEY && !env.CODEX_API_KEY ? 'verified' : 'unavailable';
+  }
+  return 'unknown';
 }
 
 /** These built-in checks have an audited local-only implementation. A provider
  * that opens a session to discover sign-in (e.g. ACP), or a custom profile,
  * receives UNKNOWN. Never run a provider's arbitrary auth hook as a preflight. */
 async function localCredentials(id: string, env: NodeJS.ProcessEnv, scope: ProviderPreflight['scope']): Promise<PreflightState> {
-  const policy = auditedLocalProbe(baseBackendId(id));
+  const entry = activeProfiles().find((row) => row.profile.id === id);
+  const policy = entry ? strictProbeForProfile(id, entry) : null;
   if (!policy || backendTrust(id) === 'third-party') return 'unknown';
+  if (policy.credentialSource === 'route') return routeCredentials(id, env, scope);
   const checker = profileDeclarations(id)?.authStatus;
   if (!checker) return 'unknown';
   const account = credentialAccountOf(id);
@@ -144,7 +195,9 @@ function stableVersion(value: string): boolean {
   return /^\d+\.\d+\.\d+$/.test(value) && value.split('.').every((part) => Number.isSafeInteger(Number(part)));
 }
 function sameDeclaration(a: ProfileEvidence, b: ProfileEvidence): boolean {
-  return a.minimum === b.minimum && a.identity.pattern === b.identity.pattern &&
+  return a.minimum === b.minimum && a.identity.pattern === b.identity.pattern && a.family === b.family &&
+    JSON.stringify(a.qualified ?? null) === JSON.stringify(b.qualified ?? null) &&
+    JSON.stringify(a.provider ?? null) === JSON.stringify(b.provider ?? null) &&
     JSON.stringify(a.identity.args ?? ['--version']) === JSON.stringify(b.identity.args ?? ['--version']);
 }
 
@@ -173,6 +226,7 @@ export async function inspectStrictProvider(input: ProviderInputs, probe: Provid
     if (!stableVersion(version) || (profile.minimum !== null && !stableVersion(profile.minimum))) return refuse('provider release or declared version floor is unqualified');
     result.version = version;
     if (profile.minimum && compareVersions(version, profile.minimum) < 0) return refuse('provider CLI version is below the declared minimum', 'unavailable');
+    if (profile.qualified && !profile.qualified.includes(version)) return refuse('provider CLI release is not one the strict route was qualified on', 'unavailable');
     result.credentials = await probe.credentials(input.backend, input.env, input.scope);
     if (result.credentials !== 'verified') return refuse('local provider credential presence is not verified', result.credentials);
     const current = probe.identify(input.backend);

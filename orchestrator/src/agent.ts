@@ -161,7 +161,8 @@ import { missionProcessDir, trackMissionProcess } from './host/mission-processes
 import { endMarkedProcesses, leftoverOpsFor, markPrefix, MISSION_MARK, missionMarkPrefix, newMissionMark } from './host/mission-leftovers.js';
 import { closeLaunchSeal, openLaunchSeal } from './backends/launch-seal.js';
 import { assertSpawnPinned, buildSealedSpawn } from './backends/sealed-spawn.js';
-import { requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictWriteRequired } from './strict-host-preflight.js';
+import { requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
+import { requireStrictRoute } from './strict-route.js';
 import { parkProviderScratch } from './backends/provider-scratch.js';
 import { packageCacheEnv } from './backends/package-cache-env.js';
 import { launchBackendName, launchForMission, replaceMissionLaunch, resolveLaunchBackend } from './backends/account-launch.js';
@@ -2849,9 +2850,19 @@ async function spawnMissionProcess(
   // cached doctor verdict or an earlier host's sign-in. This check is local only.
   if (strictWrite) {
     try {
+      // The route first: for opencode it is what Timon imposes on this environment,
+      // which the provider check below then reads (strict-route.ts).
+      const bound = strictRouteBinding(backend.name);
+      const route = await requireStrictRoute({
+        family: bound?.family ?? null, provider: bound?.provider ?? null, model: spawnOpts.cfg.model,
+        env: procEnv, args: spec.args, cwd: cwd ?? null, missionDir: tmpDir,
+      });
       const witness = await requireStrictProvider(backend.name, backendBin, procEnv);
       witness();
+      route.witness();
       requireStrictFence(launch.fence);
+      const e = route.evidence;
+      process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ${e.family} provider=${e.provider} endpoint=${e.endpoint} model=${e.model ?? 'default'} credential=${e.credential} cost=${e.cost} tools=${e.toolCalling} policy=${e.policy}\n`);
     } catch (error) { releaseFencePolicy(launch.fence); throw error; }
   }
   // Nothing awaited between the final pin check and the spawn.

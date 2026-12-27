@@ -3,7 +3,7 @@
 name: Dot Timon strict review
 on:
   push:
-    branches: [dot/fix-timon-strict-enforcement]
+    branches: [dot/fix-timon-strict-enforcement, review/timon-free-provider-strict-20261227]
   workflow_dispatch:
 permissions:
   contents: read
@@ -44,7 +44,8 @@ jobs:
           src/plugins-bundled/missions/mcp-toolset-route.test.ts
           src/backends/provider-mcp.test.ts src/remote-mcp/routes.test.ts
           src/official-providers/pi-bridge.test.ts
-          src/strict-host-preflight.test.ts src/backends/binary-identity.test.ts
+          src/strict-host-preflight.test.ts src/strict-route.test.ts src/backends/binary-identity.test.ts
+          src/official-providers/opencode-config.test.ts src/plugins/provider-acp.test.ts
           src/plugins-bundled/http/routes.test.ts
   linux-daemon:
     name: Ubuntu full daemon, part ${{ matrix.shard }}

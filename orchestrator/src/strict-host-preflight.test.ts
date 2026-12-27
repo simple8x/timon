@@ -133,11 +133,86 @@ test('official provider declaration, current host pin and actual local credentia
 
 test('unsupported providers cannot claim their own local credential preflight', async () => {
   const { auditedLocalProbe } = await import('./strict-provider-probes.js');
-  assert.equal(auditedLocalProbe('opencode'), null);
+  // opencode has an entry now, but only as a route-owned credential: no provider hook, no stored file.
+  assert.equal(auditedLocalProbe('opencode')?.credentialSource, 'route');
   assert.equal(auditedLocalProbe('any-future-provider'), null);
   for (const id of ['opencode', 'any-future-provider']) {
     const result = await inspectStrictProvider({ backend: id, scope: 'launch', env: {} });
     assert.equal(result.evidence.state, 'unknown');
     assert.equal(result.evidence.credentials, 'unknown');
   }
+});
+
+const ROUTE_KEY = 'sk-or-integration-never-logged';
+/** The registry caches its active list; a binary pin alone does not invalidate it. */
+async function refreshRegistry(): Promise<void> {
+  const { registerFileProfile } = await import('./backends/registry.js');
+  registerFileProfile('strict-route-refresh', { id: 'strict-route-refresh', dialect: 'codex', label: 'refresh', defaultModel: null, models: [] } as never)();
+}
+const OPENROUTER = { id: 'openrouter-free', name: 'OpenRouter free', baseUrl: 'https://openrouter.ai/api/v1', envKey: 'BACKEND_OPENROUTER_API_KEY', wireApi: 'responses' };
+
+test('opencode qualifies only on the exact qualified release, with the anonymous route Timon imposes', { skip: process.platform === 'win32' }, async () => {
+  await import('../tests/helpers/claude-provider.js');
+  const { config, setConfig } = await import('./config/load.js');
+  const { requireStrictProviderDeclaration, strictRouteBinding } = await import('./strict-host-preflight.js');
+  const { applyOpencodeRoute, prepareOpencodeHome } = await import('./strict-route.js');
+  const original = config();
+  const dir = mkdtempSync(join(tmpdir(), 'timon-preflight-opencode-'));
+  const bin = join(dir, 'opencode');
+  const stub = (version: string) => { writeFileSync(bin, `#!/bin/sh\necho "${version}"\n`); chmodSync(bin, 0o755); };
+  try {
+    stub('1.19.5');
+    setConfig({ ...original, host: { ...original.host, binaries: { ...original.host.binaries, opencode: bin } } });
+    await refreshRegistry();
+    assert.equal(strictRouteBinding('opencode')?.family, 'opencode-anonymous-free');
+    assert.doesNotThrow(() => requireStrictProviderDeclaration('opencode'));
+    const env: NodeJS.ProcessEnv = { OPENCODE_API_KEY: 'paid-key' };
+    applyOpencodeRoute(env, 'opencode/free', prepareOpencodeHome(dir));
+    const ok = await inspectStrictProvider({ backend: 'opencode', program: bin, env, scope: 'launch' });
+    assert.equal(ok.evidence.state, 'verified', JSON.stringify(ok.evidence));
+    assert.equal(ok.evidence.version, '1.19.5');
+    assert.equal(ok.evidence.credentials, 'verified');
+    // The provider's own key, put back after the route was applied, is not the anonymous route.
+    assert.equal((await inspectStrictProvider({ backend: 'opencode', program: bin, env: { ...env, OPENCODE_API_KEY: 'paid-key' }, scope: 'launch' })).evidence.credentials, 'unavailable');
+    assert.equal((await inspectStrictProvider({ backend: 'opencode', program: bin, env: {}, scope: 'launch' })).evidence.credentials, 'unavailable');
+    assert.equal((await inspectStrictProvider({ backend: 'opencode', program: bin, env, scope: 'doctor' })).evidence.state, 'unknown');
+    for (const version of ['1.19.6', '1.19.4', '2.0.0']) {
+      stub(version);
+      const drift = await inspectStrictProvider({ backend: 'opencode', program: bin, env, scope: 'launch' });
+      assert.equal(drift.evidence.state, 'unavailable', version);
+      assert.match(drift.evidence.reason ?? '', /qualified/);
+    }
+  } finally { setConfig(original); await refreshRegistry(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a Responses profile qualifies on its own route only: audited endpoint, its own key, never the codex PASS', { skip: process.platform === 'win32' }, async () => {
+  await import('../tests/helpers/claude-provider.js');
+  const { config, setConfig } = await import('./config/load.js');
+  const { registerFileProfile } = await import('./backends/registry.js');
+  const { requireStrictProviderDeclaration, strictRouteBinding } = await import('./strict-host-preflight.js');
+  const original = config();
+  const dir = mkdtempSync(join(tmpdir(), 'timon-preflight-responses-'));
+  const bin = join(dir, 'codex');
+  writeFileSync(bin, '#!/bin/sh\necho "codex-cli 0.160.0"\n'); chmodSync(bin, 0o755);
+  const disposers: Array<() => void> = [];
+  const add = (id: string, extra: object) => disposers.push(registerFileProfile('strict-route-test', { id, dialect: 'codex', label: id, defaultModel: null, models: [], ...extra } as never));
+  try {
+    setConfig({ ...original, host: { ...original.host, binaries: { ...original.host.binaries, codex: bin } } });
+    add('or-free-test', { providerConfig: OPENROUTER });
+    add('elsewhere-test', { providerConfig: { ...OPENROUTER, baseUrl: 'https://responses.example/v1' } });
+    add('env-route-test', { env: { OPENAI_BASE_URL: 'https://openrouter.ai/api/v1' } });
+    assert.deepEqual(strictRouteBinding('or-free-test'), { family: 'codex-responses', provider: OPENROUTER });
+    assert.equal(strictRouteBinding('codex')?.family, 'codex-openai');
+    for (const id of ['elsewhere-test', 'env-route-test', 'ollama-cloud']) {
+      assert.equal(strictRouteBinding(id), null, id);
+      assert.throws(() => requireStrictProviderDeclaration(id), MissionPreflightRefusedError);
+    }
+    const env = { [OPENROUTER.envKey]: ROUTE_KEY };
+    const ok = await inspectStrictProvider({ backend: 'or-free-test', program: bin, env, scope: 'launch' });
+    assert.equal(ok.evidence.state, 'verified', JSON.stringify(ok.evidence));
+    assert.ok(!JSON.stringify(ok).includes(ROUTE_KEY));
+    // A host OpenAI credential next to the route key, or no route key at all, is not this route's credential.
+    assert.equal((await inspectStrictProvider({ backend: 'or-free-test', program: bin, env: { ...env, OPENAI_API_KEY: 'paid' }, scope: 'launch' })).evidence.credentials, 'unavailable');
+    assert.equal((await inspectStrictProvider({ backend: 'or-free-test', program: bin, env: { OPENAI_API_KEY: 'paid' }, scope: 'launch' })).evidence.credentials, 'unavailable');
+  } finally { for (const dispose of disposers) dispose(); setConfig(original); rmSync(dir, { recursive: true, force: true }); }
 });
