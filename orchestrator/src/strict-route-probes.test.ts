@@ -167,7 +167,7 @@ async function policyScenario(strict: boolean, body: (deps: { dbApi: typeof impo
 test('probe 6: the dispatcher\'s mission of a free-only task, before the task names it, reads the task\'s policy', async () => {
   await policyScenario(true, ({ dbApi, freeOnlyFor }) => {
     const taskId = `probe6-task-${Date.now()}`, missionId = `probe6-mission-${Date.now()}`;
-    dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode' });
+    dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode', modelOverride: 'opencode/free-model' });
     dbApi.setTaskLlm(taskId, 'codex', null);
     // What the dispatcher does at first spawn: the mission names its task in its source only.
     dbApi.createMission(missionId, 'probe-r5-codex', 'x', { channel: 'dispatcher', meta: { task_id: taskId } });
@@ -184,7 +184,7 @@ test('probe 7: a free-only record that cannot be written never lets a switch to 
   try {
     await policyScenario(true, ({ dbApi, freeOnlyFor }) => {
       const taskId = `probe7-task-${Date.now()}`;
-      dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode' });
+      dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode', modelOverride: 'opencode/free-model' });
       let switched = false;
       try { switched = dbApi.setTaskLlm(taskId, 'codex', null); } catch { /* refused: fine */ }
       assert.ok(!switched || freeOnlyFor({ taskId }), 'switched to a paid model with no free-only record');
@@ -195,7 +195,7 @@ test('probe 7: a free-only record that cannot be written never lets a switch to 
 test('probe 8: free-only holds with the strict writer flag off', async () => {
   await policyScenario(false, ({ dbApi, freeOnlyFor }) => {
     const taskId = `probe8-task-${Date.now()}`;
-    dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode' });
+    dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode', modelOverride: 'opencode/free-model' });
     dbApi.setTaskLlm(taskId, 'codex', null);
     assert.equal(freeOnlyFor({ taskId }), true);
   });

@@ -2331,7 +2331,7 @@ async function dispatchTick(tick: DispatchWaitTick): Promise<void> {
       // What this task asks to run on, before any redirect: a free request makes it free-only
       // for good (db.ts), and its mission inherits that before the first spawn. A failed
       // write throws: the task is not launched.
-      dbApi.recordTaskRouteRequest(taskId, planned);
+      dbApi.recordTaskRouteRequest(taskId, planned, spec.model ?? null, effectiveAgentName);
       const redirect = await redirectTaskSpawn(
         planned,
         // The scope is the task's TYPE: a long project may want its

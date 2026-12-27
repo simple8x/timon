@@ -8545,7 +8545,9 @@ function abandonTurnRetry(missionId: string, reason: string): void {
 
 // The free-only policy reads the agent, the task and the route family through the daemon (free-only-policy.ts).
 setFreeOnlyReaders({
-  agentBackend: (name) => { try { return loadConfig(name).backend ?? defaultBackendName(); } catch { return null; } },
+  agentRoute: (name) => {
+    try { const cfg = loadConfig(name); return { backend: cfg.backend ?? defaultBackendName(), model: cfg.model ?? null }; } catch { return null; }
+  },
   familyOf: (backend) => declaredRouteFamily(backend),
   mission: (missionId) => {
     const row = dbApi.getMission(missionId);
@@ -8559,11 +8561,15 @@ setFreeOnlyReaders({
 });
 // The database records each free request in the statement that makes it (db.ts triggers).
 setRoutePolicy({
-  backendFree: (backend) => backendAsksFree(backend),
+  backendFree: (backend, model, agentName) => {
+    let agentModel: string | null = null;
+    if (model === null && agentName) { try { agentModel = loadConfig(agentName).model ?? null; } catch { /* no agent: no model */ } }
+    return backendAsksFree(backend, model ?? agentModel);
+  },
   // An agent that does not exist asked for nothing; the launch reads it again (and fails closed).
   agentFree: (name) => {
-    let backend: string | undefined;
-    try { backend = loadConfig(name).backend ?? defaultBackendName(); } catch { return false; }
-    return !!backend && backendAsksFree(backend);
+    let backend: string | undefined, model: string | null;
+    try { const cfg = loadConfig(name); model = cfg.model ?? null; backend = cfg.backend ?? defaultBackendName(); } catch { return false; }
+    return !!backend && backendAsksFree(backend, model);
   },
 });

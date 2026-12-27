@@ -211,13 +211,23 @@ let missionProjectResolver: MissionProjectResolver = taskColumnOnly;
  *  The answer is written by triggers in the same statement as the row change, so no writer,
  *  present or future, can change a task's or mission's LLM without recording the request, and
  *  a failed write changes nothing. Without a policy installed nothing launches (db alone). */
-export type RoutePolicy = { backendFree(backend: string): boolean; agentFree(agentName: string): boolean };
+export type RoutePolicy = {
+  /** `model` null: the agent's own model (`agentName`) applies. */
+  backendFree(backend: string, model: string | null, agentName: string | null): boolean;
+  agentFree(agentName: string): boolean;
+};
 let routePolicy: RoutePolicy | null = null;
-function askFree(kind: 'backend' | 'agent', name: unknown): number {
-  if (typeof name !== 'string' || !name) return 0;
-  if (!routePolicy) return 0;
-  try { return (kind === 'backend' ? routePolicy.backendFree(name) : routePolicy.agentFree(name)) ? 1 : 0; }
+const text = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
+function askBackendFree(backend: unknown, model: unknown, agent: unknown): number {
+  const name = text(backend);
+  if (!name || !routePolicy) return 0;
+  try { return routePolicy.backendFree(name, text(model), text(agent)) ? 1 : 0; }
   catch { return 1; } // cannot tell: free-only (fail closed)
+}
+function askAgentFree(agent: unknown): number {
+  const name = text(agent);
+  if (!name || !routePolicy) return 0;
+  try { return routePolicy.agentFree(name) ? 1 : 0; } catch { return 1; }
 }
 
 export function setMissionProjectResolver(fn: MissionProjectResolver | null): void {
@@ -2954,8 +2964,8 @@ if (!taskCols.includes('free_only')) db.exec(`ALTER TABLE tasks ADD COLUMN free_
 if (!(db.prepare(`PRAGMA table_info(missions)`).all() as { name: string }[]).some((c) => c.name === 'free_only')) {
   db.exec(`ALTER TABLE missions ADD COLUMN free_only INTEGER NOT NULL DEFAULT 0`);
 }
-db.function('timon_backend_free', { deterministic: false }, (backend: unknown) => askFree('backend', backend));
-db.function('timon_agent_free', { deterministic: false }, (agent: unknown) => askFree('agent', agent));
+db.function('timon_backend_free', { deterministic: false }, (backend: unknown, model: unknown, agent: unknown) => askBackendFree(backend, model, agent));
+db.function('timon_agent_free', { deterministic: false }, (agent: unknown) => askAgentFree(agent));
 const TASK_OF_MISSION_META = `CASE WHEN json_valid(NEW.source_meta) THEN json_extract(NEW.source_meta, '$.task_id') END`;
 db.exec(`
 DROP TRIGGER IF EXISTS free_only_sticky_task;
@@ -2968,11 +2978,12 @@ CREATE TRIGGER free_only_sticky_mission BEFORE UPDATE OF free_only ON missions
   BEGIN SELECT RAISE(ABORT, 'free_only cannot be cleared'); END;
 DROP TRIGGER IF EXISTS free_only_task_insert;
 CREATE TRIGGER free_only_task_insert AFTER INSERT ON tasks
-  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override) OR timon_agent_free(NEW.agent_name))
+  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name) OR timon_agent_free(NEW.agent_name))
   BEGIN UPDATE tasks SET free_only = 1 WHERE id = NEW.id; END;
 DROP TRIGGER IF EXISTS free_only_task_route;
-CREATE TRIGGER free_only_task_route AFTER UPDATE OF backend_override, agent_name ON tasks
-  WHEN NEW.free_only = 0 AND (timon_backend_free(OLD.backend_override) OR timon_backend_free(NEW.backend_override)
+CREATE TRIGGER free_only_task_route AFTER UPDATE OF backend_override, model_override, agent_name ON tasks
+  WHEN NEW.free_only = 0 AND (timon_backend_free(OLD.backend_override, OLD.model_override, OLD.agent_name)
+    OR timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name)
     OR timon_agent_free(OLD.agent_name) OR timon_agent_free(NEW.agent_name))
   BEGIN UPDATE tasks SET free_only = 1 WHERE id = NEW.id; END;
 DROP TRIGGER IF EXISTS free_only_task_to_mission;
@@ -2981,26 +2992,27 @@ CREATE TRIGGER free_only_task_to_mission AFTER UPDATE OF free_only, mission_id O
   BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.mission_id AND free_only = 0; END;
 DROP TRIGGER IF EXISTS free_only_mission_insert;
 CREATE TRIGGER free_only_mission_insert AFTER INSERT ON missions
-  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override) OR timon_agent_free(NEW.agent_name)
+  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name) OR timon_agent_free(NEW.agent_name)
     OR EXISTS (SELECT 1 FROM tasks WHERE id = ${TASK_OF_MISSION_META} AND free_only = 1))
   BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.id; END;
 DROP TRIGGER IF EXISTS free_only_mission_route;
-CREATE TRIGGER free_only_mission_route AFTER UPDATE OF backend_override, agent_name ON missions
-  WHEN NEW.free_only = 0 AND (timon_backend_free(OLD.backend_override) OR timon_backend_free(NEW.backend_override)
+CREATE TRIGGER free_only_mission_route AFTER UPDATE OF backend_override, model_override, agent_name ON missions
+  WHEN NEW.free_only = 0 AND (timon_backend_free(OLD.backend_override, OLD.model_override, OLD.agent_name)
+    OR timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name)
     OR timon_agent_free(OLD.agent_name) OR timon_agent_free(NEW.agent_name))
   BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.id; END;
 `);
 const markTaskFreeOnlyStmt = db.prepare(`UPDATE tasks SET free_only = 1 WHERE id = ? AND free_only = 0`);
 const markMissionFreeOnlyStmt = db.prepare(`UPDATE missions SET free_only = 1 WHERE id = ? AND free_only = 0`);
-const recordTaskRequestStmt = db.prepare(`UPDATE tasks SET free_only = 1 WHERE id = ? AND free_only = 0 AND timon_backend_free(?)`);
+const recordTaskRequestStmt = db.prepare(`UPDATE tasks SET free_only = 1 WHERE id = ? AND free_only = 0 AND timon_backend_free(?, ?, ?)`);
 /** Installs the policy, then records open rows written before it existed (or before an upgrade). */
 export function setRoutePolicy(policy: RoutePolicy | null): void {
   routePolicy = policy;
   if (!policy) return;
   db.exec(`UPDATE tasks SET free_only = 1 WHERE free_only = 0 AND status IN ('PENDING', 'BLOCKED')
-    AND (timon_backend_free(backend_override) OR timon_agent_free(agent_name))`);
+    AND (timon_backend_free(backend_override, model_override, agent_name) OR timon_agent_free(agent_name))`);
   db.exec(`UPDATE missions SET free_only = 1 WHERE free_only = 0 AND ended_at IS NULL
-    AND (timon_backend_free(backend_override) OR timon_agent_free(agent_name))`);
+    AND (timon_backend_free(backend_override, model_override, agent_name) OR timon_agent_free(agent_name))`);
 }
 // One row per integration branch of a repository. The branch is created here
 // (state 'branch'); the later steps of the pull request pipeline fill the PR
@@ -7797,8 +7809,8 @@ export const dbApi = {
   },
   /** A free route was asked for this task (the dispatcher's planned backend, before any
    *  redirect): recorded durably; a failed write throws, so the launch does not happen. */
-  recordTaskRouteRequest(taskId: string, backend: string | null): void {
-    if (backend) recordTaskRequestStmt.run(taskId, backend);
+  recordTaskRouteRequest(taskId: string, backend: string | null, model: string | null, agentName: string | null): void {
+    if (backend) recordTaskRequestStmt.run(taskId, backend, model, agentName);
   },
   markTaskFreeOnly(taskId: string): void { markTaskFreeOnlyStmt.run(taskId); },
   markMissionFreeOnly(missionId: string): void { markMissionFreeOnlyStmt.run(missionId); },

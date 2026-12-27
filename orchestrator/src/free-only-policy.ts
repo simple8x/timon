@@ -22,9 +22,10 @@ import { MissionPreflightRefusedError } from './resources.js';
 import { isFreeFamily, isProvenFreeFamily, type StrictRouteFamily } from './strict-route.js';
 
 export type InferenceScope = { agentName?: string | null; missionId?: string | null; taskId?: string | null };
-type Row = { free_only?: number | null; backend_override?: string | null };
+type Row = { free_only?: number | null; backend_override?: string | null; model_override?: string | null };
 export type PolicyReaders = {
-  agentBackend(agentName: string): string | null;
+  /** The agent's own backend and model. */
+  agentRoute(agentName: string): { backend: string | null; model: string | null } | null;
   familyOf(backend: string): StrictRouteFamily | null;
   /** The mission row and the task it was launched for (linked, or named in its source). */
   mission(missionId: string): (Row & { task_id?: string | null }) | null;
@@ -34,19 +35,28 @@ export type PolicyReaders = {
 let readers: PolicyReaders | null = null;
 export function setFreeOnlyReaders(next: PolicyReaders | null): void { readers = next; }
 
-/** Does this backend ask for a free route (claimed or proven)? */
-export function backendAsksFree(backend: string, read: PolicyReaders | null = readers): boolean {
+/** Does this backend + model ask for a free route? A Responses route that claims to be free
+ * does, whatever the model (it is bound to its pinned one); opencode does when the model is
+ * one of its own provider's (`opencode/…`), the provider its anonymous route serves. Opencode
+ * on another provider's model, or on its configured default, is an ordinary (paid) request. */
+export function routeAsksFree(family: StrictRouteFamily | null, model: string | null | undefined): boolean {
+  if (family === 'opencode-anonymous-free') return typeof model === 'string' && model.startsWith('opencode/');
+  return isFreeFamily(family);
+}
+export function backendAsksFree(backend: string, model: string | null | undefined, read: PolicyReaders | null = readers): boolean {
   if (!read) return true;
-  return isFreeFamily(read.familyOf(backend));
+  return routeAsksFree(read.familyOf(backend), model);
 }
 
 export function freeOnlyFor(scope: InferenceScope, env: NodeJS.ProcessEnv = process.env, read: PolicyReaders | null = readers): boolean {
   if (env.TIMON_STRICT_FREE_ONLY === '1') return true;
   if (!read) return true;
   try {
-    const free = (backend: string | null | undefined) => !!backend && isFreeFamily(read.familyOf(backend));
-    const marked = (row: Row | null) => !!row && (row.free_only === 1 || free(row.backend_override));
-    if (scope.agentName && free(read.agentBackend(scope.agentName))) return true;
+    const agent = scope.agentName ? read.agentRoute(scope.agentName) : null;
+    const free = (backend: string | null | undefined, model: string | null | undefined) =>
+      !!backend && routeAsksFree(read.familyOf(backend), model ?? agent?.model ?? null);
+    const marked = (row: Row | null) => !!row && (row.free_only === 1 || free(row.backend_override, row.model_override));
+    if (agent && free(agent.backend, agent.model)) return true;
     const mission = scope.missionId ? read.mission(scope.missionId) : null;
     if (marked(mission)) return true;
     for (const taskId of new Set([scope.taskId, mission?.task_id].filter((id): id is string => !!id))) {

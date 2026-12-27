@@ -18,7 +18,7 @@ const uid = (prefix: string) => `${prefix}-${process.pid}-${Date.now()}-${seq++}
 
 function readers(over: Partial<PolicyReaders> = {}): PolicyReaders {
   return {
-    agentBackend: () => 'codex',
+    agentRoute: () => ({ backend: 'codex', model: null }),
     familyOf: (backend) => FAMILIES[backend] ?? null,
     mission: () => null,
     task: () => null,
@@ -38,14 +38,18 @@ test('freeOnlyFor: every source that asked for a free route keeps the scope free
   assert.equal(freeOnlyFor({ agentName: 'a', missionId: uid('m') }, PLAIN, readers()), false, 'paid everywhere');
   assert.equal(freeOnlyFor({}, { TIMON_STRICT_FREE_ONLY: '1' }, readers()), true, 'operator switch');
   assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, null), true, 'no readers');
-  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentBackend: () => 'opencode' })), true, 'agent declared free');
-  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentBackend: () => 'or-free' })), true, 'claimed free counts as asked');
-  assert.equal(freeOnlyFor({ taskId: 't' }, PLAIN, readers({ task: () => ({ backend_override: 'opencode' }) })), true, 'task override');
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentRoute: () => ({ backend: 'opencode', model: 'opencode/free-model' }) })), true, 'agent declared free');
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentRoute: () => ({ backend: 'or-free', model: null }) })), true, 'claimed free counts as asked');
+  assert.equal(freeOnlyFor({ taskId: 't' }, PLAIN, readers({ task: () => ({ backend_override: 'opencode', model_override: 'opencode/free-model' }) })), true, 'task override');
   assert.equal(freeOnlyFor({ taskId: 't' }, PLAIN, readers({ task: () => ({ free_only: 1, backend_override: 'codex' }) })), true, 'task record outlives a rewrite');
   assert.equal(freeOnlyFor({ missionId: 'm' }, PLAIN, readers({ mission: () => ({ free_only: 1 }) })), true, 'mission record');
-  assert.equal(freeOnlyFor({ missionId: 'm' }, PLAIN, readers({ mission: () => ({ backend_override: 'opencode' }) })), true, 'mission override');
+  assert.equal(freeOnlyFor({ missionId: 'm' }, PLAIN, readers({ mission: () => ({ backend_override: 'opencode', model_override: 'opencode/free-model' }) })), true, 'mission override');
   assert.equal(freeOnlyFor({ missionId: 'm' }, PLAIN, readers({ mission: () => ({ task_id: 't' }), task: () => ({ free_only: 1 }) })), true, 'task named by the mission');
-  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentBackend: () => { throw Error('db gone'); } })), true, 'unreadable');
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentRoute: () => { throw Error('db gone'); } })), true, 'unreadable');
+  // Opencode on another provider's model, or its configured default, is an ordinary request.
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentRoute: () => ({ backend: 'opencode', model: 'anthropic/claude' }) })), false, 'opencode, paid provider');
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentRoute: () => ({ backend: 'opencode', model: null }) })), false, 'opencode default model');
+  assert.equal(freeOnlyFor({ agentName: 'a', taskId: 't' }, PLAIN, readers({ task: () => ({ backend_override: 'opencode', model_override: null }), agentRoute: () => ({ backend: 'codex', model: 'opencode/free-model' }) })), true, 'task on opencode, model from its agent');
 });
 
 test('requireFreeOnlyInference: a free-only scope takes only a route proven free before any request', async () => {
@@ -65,24 +69,24 @@ test('db: task creation, task/series LLM changes, mission creation and mission o
   await withEnv({ TIMON_MCP_HARD_ALLOWLIST: undefined }, () => {
     const base = { cwd: tmpdir(), permission_mode: 'acceptEdits' as const, skills: [], mcp_servers: [], memory_scope: 'NONE' as const };
     upsertAgent({ name: 'fo-codex', system_prompt: 't', config: { backend: 'codex', ...base } });
-    upsertAgent({ name: 'fo-opencode', system_prompt: 't', config: { backend: 'opencode', ...base } });
+    upsertAgent({ name: 'fo-opencode', system_prompt: 't', config: { backend: 'opencode', model: 'opencode/free-model', ...base } });
 
     const task = uid('fo-task');
-    dbApi.createTask(task, 'x', 'fo-codex', { backendOverride: 'opencode' });
+    dbApi.createTask(task, 'x', 'fo-codex', { backendOverride: 'opencode', modelOverride: 'opencode/free-model' });
     dbApi.setTaskLlm(task, 'codex', null);
     assert.equal(freeOnlyFor({ taskId: task }), true, 'createTask → setTaskLlm');
 
     const rewritten = uid('fo-task');
     dbApi.createTask(rewritten, 'x', 'fo-codex', {});
     assert.equal(freeOnlyFor({ taskId: rewritten }), false, 'a paid task stays paid');
-    dbApi.setTaskLlm(rewritten, 'opencode', null);
+    dbApi.setTaskLlm(rewritten, 'opencode', 'opencode/free-model');
     dbApi.setTaskLlm(rewritten, 'claude', null);
     assert.equal(freeOnlyFor({ taskId: rewritten }), true, 'opencode then claude');
 
     const mission = uid('fo-mission');
     dbApi.createMission(mission, 'fo-codex', 'x');
     assert.equal(freeOnlyFor({ agentName: 'fo-codex', missionId: mission }), false);
-    dbApi.setMissionLlmOverrides(mission, 'opencode', null);
+    dbApi.setMissionLlmOverrides(mission, 'opencode', 'opencode/free-model');
     dbApi.setMissionLlmOverrides(mission, 'codex', null);
     assert.equal(freeOnlyFor({ agentName: 'fo-codex', missionId: mission }), true, 'mission override then a fallback');
 
@@ -102,7 +106,7 @@ test('db: a series LLM switch records the free request of each task it rewrites'
     const series = uid('fo-series');
     const task = uid('fo-series-task');
     dbApi.createTask(task, 'x', 'fo-series', { type: 'code', seriesId: series });
-    assert.equal(dbApi.setSeriesLlmOverride(series, 'code', 'opencode', null), 1);
+    assert.equal(dbApi.setSeriesLlmOverride(series, 'code', 'opencode', 'opencode/free-model'), 1);
     assert.equal(dbApi.setSeriesLlmOverride(series, 'code', 'codex', null), 1);
     assert.equal(freeOnlyFor({ taskId: task }), true);
   });
@@ -206,7 +210,7 @@ test('db: the free-only record is never cleared, a policy that cannot answer rec
   const { backendAsksFree } = await import('./free-only-policy.js');
   const base = { cwd: tmpdir(), permission_mode: 'acceptEdits' as const, skills: [], mcp_servers: [], memory_scope: 'NONE' as const };
   upsertAgent({ name: 'fo-paid', system_prompt: 't', config: { backend: 'codex', ...base } });
-  upsertAgent({ name: 'fo-free', system_prompt: 't', config: { backend: 'opencode', ...base } });
+  upsertAgent({ name: 'fo-free', system_prompt: 't', config: { backend: 'opencode', model: 'opencode/free-model', ...base } });
   const freeOnlyOf = (table: 'tasks' | 'missions', id: string) => (db.prepare(`SELECT free_only FROM ${table} WHERE id = ?`).get(id) as { free_only: number }).free_only;
 
   const task = uid('fo-sticky');
@@ -233,7 +237,7 @@ test('db: the free-only record is never cleared, a policy that cannot answer rec
   dbApi.createTask(policyDown, 'x', 'fo-paid', {});
   setRoutePolicy({ backendFree: () => { throw Error('registry unreadable'); }, agentFree: () => { throw Error('registry unreadable'); } });
   try { dbApi.setTaskLlm(policyDown, 'codex', null); } finally {
-    setRoutePolicy({ backendFree: (b) => backendAsksFree(b), agentFree: () => false });
+    setRoutePolicy({ backendFree: (b, m) => backendAsksFree(b, m), agentFree: () => false });
   }
   assert.equal(freeOnlyOf('tasks', policyDown), 1, 'cannot tell: free-only');
 
@@ -241,7 +245,7 @@ test('db: the free-only record is never cleared, a policy that cannot answer rec
   dbApi.createTask(fresh, 'x', 'fo-paid', {});
   db.exec(`CREATE TEMP TRIGGER fo_fail_write BEFORE UPDATE OF free_only ON tasks BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
   try {
-    assert.throws(() => dbApi.setTaskLlm(fresh, 'opencode', null), /disk I\/O error/, 'the record cannot be written: the change fails');
+    assert.throws(() => dbApi.setTaskLlm(fresh, 'opencode', 'opencode/free-model'), /disk I\/O error/, 'the record cannot be written: the change fails');
   } finally { db.exec(`DROP TRIGGER fo_fail_write`); }
   assert.equal(dbApi.getTask(fresh)?.backend_override ?? null, null, 'nothing changed');
 });
