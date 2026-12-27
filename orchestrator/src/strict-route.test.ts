@@ -8,7 +8,7 @@ import { MissionPreflightRefusedError } from './resources.js';
 import {
   applyOpencodeRoute, auditedEndpoint, codexArgsProblems, codexConfigProblems, codexEnvProblems, inspectResponsesRoute,
   opencodeEnvProblems, opencodeHostProblems, opencodeStrictModel, prepareOpencodeHome, requireRetainingRouteAllowed,
-  requireStrictRoute, RESPONSES_ENDPOINTS, STRICT_ROUTE_POLICY_REVISION, type RouteDeps, type RouteFetch,
+  readCapped, requireStrictRoute, resetRouteSpendForTest, responsesModel, RESPONSES_ENDPOINTS, STRICT_ROUTE_POLICY_REVISION, type RouteDeps, type RouteFetch,
 } from './strict-route.js';
 
 const KEY = 'sk-or-test-never-logged-0123456789';
@@ -190,7 +190,7 @@ test('only an audited Responses endpoint, over https, with one explicit model qu
   const { env, dir } = codexHome(providerToml());
   env.BACKEND_OPENROUTER_API_KEY = KEY;
   try {
-    for (const model of [undefined, '', 'openrouter/auto', `${FREE},paid/model`]) {
+    for (const model of [undefined, '', 'openrouter/auto', 'openrouter/free', `${FREE},paid/model`]) {
       await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model, env, args: ['--model', String(model)], cwd: dir, missionDir: dir }, deps(dir, dir)));
     }
     await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: { ...OR, baseUrl: 'https://api.openai.com/v1' }, model: FREE, env, args: ['--model', FREE], cwd: dir, missionDir: dir }, deps(dir, dir)), /audited/);
@@ -198,20 +198,30 @@ test('only an audited Responses endpoint, over https, with one explicit model qu
 });
 
 type Answer = { status?: number; body: unknown } | Error;
-function fakeFetch(models: Answer, key: Answer, seen: Array<{ url: string; auth: string | undefined; redirect: string }> = []): RouteFetch {
+function stream(text: string, chunk = 64 * 1024): ReadableStream<Uint8Array> {
+  const bytes = new TextEncoder().encode(text);
+  let at = 0;
+  return new ReadableStream({ pull(controller) {
+    if (at >= bytes.length) { controller.close(); return; }
+    controller.enqueue(bytes.slice(at, at + chunk)); at += chunk;
+  } });
+}
+function fakeFetch(models: Answer, key: Answer | (() => Answer), seen: Array<{ url: string; auth: string | undefined; redirect: string }> = []): RouteFetch {
   return async (url, init) => {
     seen.push({ url, auth: init.headers.authorization, redirect: init.redirect });
-    const answer = url.endsWith('/models') ? models : key;
+    const answer = url.endsWith('/models') ? models : typeof key === 'function' ? key() : key;
     if (answer instanceof Error) throw answer;
     const status = answer.status ?? 200;
-    return { ok: status === 200, status, text: async () => JSON.stringify(answer.body) };
+    return { ok: status === 200, status, body: stream(JSON.stringify(answer.body)) };
   };
 }
 const freeRow = { id: FREE, pricing: { prompt: '0', completion: '0', request: '0', image: '0' }, supported_parameters: ['tools', 'tool_choice'] };
 const paidRow = { id: 'vendor/model-a', pricing: { prompt: '0.000001', completion: '0.000002' }, supported_parameters: ['tools'] };
-const freeKey = { data: { is_free_tier: true, limit: null, usage: 0 } };
+const freeKey = { data: { is_free_tier: true, limit: null, usage: 0, byok_usage: 0 } };
+const spent = (usage: number, byok = 0) => ({ data: { is_free_tier: true, limit: null, usage, byok_usage: byok } });
 
 test('free Responses route: exact zero price, tool calling and a key that cannot spend, read fresh; the key only goes to the key endpoint', async () => {
+  resetRouteSpendForTest();
   const endpoint = RESPONSES_ENDPOINTS[0]!;
   const seen: Array<{ url: string; auth: string | undefined; redirect: string }> = [];
   const ok = await inspectResponsesRoute(endpoint, FREE, KEY, fakeFetch({ body: { data: [paidRow, freeRow] } }, { body: freeKey }, seen));
@@ -220,7 +230,7 @@ test('free Responses route: exact zero price, tool calling and a key that cannot
   assert.equal(seen.find((s) => s.url === endpoint.modelsUrl)?.auth, undefined);
   assert.equal(seen.find((s) => s.url === endpoint.keyUrl)?.auth, `Bearer ${KEY}`);
   assert.ok(seen.every((s) => s.redirect === 'error'));
-  assert.equal((await inspectResponsesRoute(endpoint, FREE, KEY, fakeFetch({ body: { data: [freeRow] } }, { body: { data: { is_free_tier: false, limit: 0 } } }))).cost, 'verified-zero');
+  assert.equal((await inspectResponsesRoute(endpoint, FREE, KEY, fakeFetch({ body: { data: [freeRow] } }, { body: { data: { is_free_tier: false, limit: 0, usage: 0, byok_usage: 0 } } }))).cost, 'verified-zero');
   const blocked: Array<[string, Answer, Answer]> = [
     ['paid price', { body: { data: [{ ...freeRow, pricing: { ...freeRow.pricing, completion: '0.0000001' } }] } }, { body: freeKey }],
     ['price unknown', { body: { data: [{ ...freeRow, pricing: { prompt: '0' } }] } }, { body: freeKey }],
@@ -228,7 +238,10 @@ test('free Responses route: exact zero price, tool calling and a key that cannot
     ['model gone: no fallback to the paid sibling', { body: { data: [paidRow] } }, { body: freeKey }],
     ['ambiguous model', { body: { data: [freeRow, freeRow] } }, { body: freeKey }],
     ['no tool calling', { body: { data: [{ ...freeRow, supported_parameters: ['temperature'] }] } }, { body: freeKey }],
-    ['key can spend', { body: { data: [freeRow] } }, { body: { data: { is_free_tier: false, limit: null } } }],
+    ['key can spend', { body: { data: [freeRow] } }, { body: { data: { is_free_tier: false, limit: null, usage: 0, byok_usage: 0 } } }],
+    ['own spend unreported', { body: { data: [freeRow] } }, { body: { data: { is_free_tier: true, byok_usage: 0 } } }],
+    ['BYOK spend unreported', { body: { data: [freeRow] } }, { body: { data: { is_free_tier: true, usage: 0 } } }],
+    ['router pricing -1', { body: { data: [{ ...freeRow, pricing: { prompt: '-1', completion: '-1' } }] } }, { body: freeKey }],
     ['key status unknown', { body: { data: [freeRow] } }, { body: {} }],
     ['quota or auth error', { body: { data: [freeRow] } }, { status: 401, body: {} }],
     ['price list down', { status: 503, body: {} }, { body: freeKey }],
@@ -242,6 +255,7 @@ test('free Responses route: exact zero price, tool calling and a key that cannot
 });
 
 test('codex free launch binds model, file, environment and evidence, and the re-check sees a rewritten config', async () => {
+  resetRouteSpendForTest();
   const { env, dir } = codexHome(providerToml());
   env.BACKEND_OPENROUTER_API_KEY = KEY;
   const args = ['exec', '--json', '--model', FREE, '-'];
@@ -265,6 +279,63 @@ test('codex free launch binds model, file, environment and evidence, and the re-
       refused(plain.witness);
     } finally { rmSync(builtin.dir, { recursive: true, force: true }); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('only a pinned concrete model qualifies: no router namespace, alias, routing variant or list', () => {
+  const endpoint = RESPONSES_ENDPOINTS[0]!;
+  for (const model of ['openrouter/auto', 'openrouter/free', 'openrouter/anything', '~anthropic/claude-latest', 'vendor/model:nitro', 'vendor/model:floor',
+    'vendor/model:online', 'model-without-vendor', 'Vendor/Model:free', 'vendor/model:free:free', 'vendor/a,vendor/b', 'vendor/model ', 'vendor//model']) {
+    refused(() => responsesModel(endpoint, model));
+  }
+  assert.equal(responsesModel(endpoint, FREE), FREE);
+  assert.equal(responsesModel(endpoint, 'vendor/model-a'), 'vendor/model-a');
+});
+
+test('the key spend is held for the whole mission: any own or BYOK spend after a launch refuses every later launch on that key', async () => {
+  resetRouteSpendForTest();
+  const { env, dir } = codexHome(providerToml());
+  env.BACKEND_OPENROUTER_API_KEY = KEY;
+  const args = ['exec', '--model', FREE, '-'];
+  let key: unknown = spent(1.5, 0);
+  const fetch = fakeFetch({ body: { data: [freeRow] } }, () => ({ body: key }));
+  const launch = () => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir }, deps(dir, dir, fetch));
+  try {
+    const first = await launch();
+    assert.equal(await first.afterExit!(), null, 'no spend during the turn');
+    const second = await launch();
+    key = spent(1.5, 0.02);
+    const violation = await second.afterExit!();
+    assert.match(violation ?? '', /BYOK/);
+    assert.ok(!violation!.includes(KEY));
+    await refusedAsync(launch, /spent/);
+    key = spent(1.5, 0);
+    await refusedAsync(launch, /spent/);
+    // A spend between turns (outside a watched process) is seen at the next launch too.
+    resetRouteSpendForTest(); key = spent(0, 0);
+    await launch();
+    key = spent(0.001, 0);
+    await refusedAsync(launch, /between launches/);
+    // An unreadable spend after a turn cannot be proven zero: tainted.
+    resetRouteSpendForTest(); key = spent(0, 0);
+    const third = await launch();
+    key = new Error(`down ${KEY}`);
+    assert.match((await third.afterExit!()) ?? '', /could not be read/);
+    key = spent(0, 0);
+    await refusedAsync(launch);
+  } finally { resetRouteSpendForTest(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('metadata is cut while it streams: the cap is enforced before a full download', async () => {
+  let pulled = 0;
+  const endless = new ReadableStream<Uint8Array>({ pull(controller) { pulled++; controller.enqueue(new Uint8Array(1024)); } });
+  await assert.rejects(readCapped(endless, 10 * 1024), /too large/);
+  assert.ok(pulled <= 12, `stopped after ${pulled} chunks`);
+  assert.equal(await readCapped(stream('x'.repeat(4096), 1000), 4096), 'x'.repeat(4096));
+  await assert.rejects(readCapped(stream('x'.repeat(4097), 1000), 4096), /too large/);
+  await assert.rejects(readCapped(null), MissionPreflightRefusedError);
+  await assert.rejects(readCapped(stream('\xff'.repeat(4)).pipeThrough(new TransformStream({ transform(c, ctl) { ctl.enqueue(new Uint8Array([0xff, 0xfe])); } }))));
+  const declared: RouteFetch = async () => ({ ok: true, status: 200, headers: { get: (n: string) => (n === 'content-length' ? String(64 * 1024 * 1024) : null) }, body: stream('{}') });
+  await refusedAsync(() => inspectResponsesRoute(RESPONSES_ENDPOINTS[0]!, FREE, KEY, declared), /too large/);
 });
 
 test('the policy revision names this exact rule set', () => {

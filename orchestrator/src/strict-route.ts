@@ -56,7 +56,10 @@ const OPENCODE_FIXED_FLAGS = Object.freeze({
 export type ResponsesEndpoint = {
   readonly id: string; readonly baseUrl: string; readonly wireApi: 'responses';
   readonly modelsUrl: string; readonly keyUrl: string; readonly dataUse: 'provider-may-retain';
-  readonly forbiddenModels: readonly string[];
+  /** Namespaces served by the endpoint's own routers / meta-models: never a pinned model. */
+  readonly routerNamespaces: readonly string[];
+  /** Variant suffixes that keep the same concrete model (`:free` = its free endpoints only). */
+  readonly pinnedVariants: readonly string[];
 };
 /** Audited Responses endpoints. Field mapping of the metadata answers is
  * PROPOSED (from the endpoint's documentation, not yet observed by Timon):
@@ -69,13 +72,16 @@ export const RESPONSES_ENDPOINTS: readonly ResponsesEndpoint[] = Object.freeze([
     modelsUrl: 'https://openrouter.ai/api/v1/models',
     keyUrl: 'https://openrouter.ai/api/v1/key',
     dataUse: 'provider-may-retain' as const,
-    // Routers pick a model server-side: the price of the bound slug says nothing.
-    forbiddenModels: Object.freeze(['openrouter/auto']),
+    // `openrouter/auto`, `openrouter/free` and every other `openrouter/*` entry pick a model
+    // server-side: the price of the slug says nothing about what answers.
+    routerNamespaces: Object.freeze(['openrouter']),
+    pinnedVariants: Object.freeze(['', ':free']),
   }),
 ]);
 
 /** Bounds of the metadata read. PROPOSED: the timeout reuses the existing local
- * credential probe bound; the size cap only has to hold the endpoint's model list. */
+ * credential probe bound; the size cap only has to hold the endpoint's model list.
+ * The cap is enforced while the body streams, never after a full download. */
 export const ROUTE_METADATA_TIMEOUT_MS = 3_000;
 export const ROUTE_METADATA_MAX_BYTES = 16 * 1024 * 1024;
 
@@ -298,14 +304,39 @@ export function auditedEndpoint(provider: CodexProviderConfig | null | undefined
   return RESPONSES_ENDPOINTS.find((entry) => entry.baseUrl === normalizedUrl(provider.baseUrl) && entry.wireApi === provider.wireApi) ?? null;
 }
 
+/** A concrete model `<vendor>/<model>[variant]`: not a router namespace, no alias
+ * characters, no fallback list, only a variant that keeps the same model. The
+ * endpoint's own list must then hold exactly this id (an alias is not listed). */
+const PINNED_SLUG = /^([a-z0-9][a-z0-9._-]{0,63})\/([a-z0-9][a-z0-9._-]{0,127})(:[a-z]+)?$/;
 export function responsesModel(endpoint: ResponsesEndpoint, model: string | null | undefined): string {
-  if (typeof model !== 'string' || !PLAIN_MODEL.test(model) || model.includes(',') || endpoint.forbiddenModels.includes(model)) {
-    refuse('Responses free route needs one explicit model slug (no router, no fallback list)');
+  const pinned = typeof model === 'string' ? PINNED_SLUG.exec(model) : null;
+  if (!pinned || endpoint.routerNamespaces.includes(pinned[1]!) || !endpoint.pinnedVariants.includes(pinned[3] ?? '')) {
+    refuse('Responses free route needs one pinned concrete model slug (no router, alias, variant or fallback list)');
   }
-  return model;
+  return model as string;
 }
 
-export type RouteFetch = (url: string, init: { headers: Record<string, string>; signal: AbortSignal; redirect: 'error' }) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+export type RouteResponse = { ok: boolean; status: number; headers?: { get(name: string): string | null }; body: ReadableStream<Uint8Array> | null };
+export type RouteFetch = (url: string, init: { headers: Record<string, string>; signal: AbortSignal; redirect: 'error' }) => Promise<RouteResponse>;
+
+/** Reads at most `cap` bytes from the stream, cancelling it beyond. */
+export async function readCapped(body: ReadableStream<Uint8Array> | null, cap = ROUTE_METADATA_MAX_BYTES): Promise<string> {
+  if (!body) refuse('route metadata has no body');
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > cap) {
+      await reader.cancel().catch(() => undefined);
+      refuse('route metadata answer is too large');
+    }
+    chunks.push(value);
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+}
 
 async function readJson(fetcher: RouteFetch, url: string, headers: Record<string, string>): Promise<unknown> {
   if (!url.startsWith('https://')) refuse('route metadata must be read over https');
@@ -314,20 +345,58 @@ async function readJson(fetcher: RouteFetch, url: string, headers: Record<string
   try {
     const res = await fetcher(url, { headers, signal, redirect: 'error' });
     if (!res.ok) refuse(`route metadata answered HTTP ${res.status}`);
-    text = await res.text();
+    const declared = Number(res.headers?.get('content-length') ?? NaN);
+    if (Number.isFinite(declared) && declared > ROUTE_METADATA_MAX_BYTES) refuse('route metadata answer is too large');
+    text = await readCapped(res.body);
   } catch (error) {
     if (error instanceof MissionPreflightRefusedError) throw error;
     refuse('route metadata could not be read');
   }
-  if (text.length > ROUTE_METADATA_MAX_BYTES) refuse('route metadata answer is too large');
   try { return JSON.parse(text); } catch { refuse('route metadata is not JSON'); }
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const exactZero = (v: unknown) => (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' && Number(v) === 0;
+const amount = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+/** What the key has spent so far: its own credits and its BYOK traffic (a request
+ * served with the account's own provider key is billed by that provider, not here).
+ * PROPOSED field mapping (`usage`, `byok_usage`); either missing = cannot prove = BLOCKED. */
+export type KeySpend = { usage: number; byok: number };
+
+async function keySpend(endpoint: ResponsesEndpoint, key: string, fetcher: RouteFetch): Promise<{ spend: KeySpend; cannotSpend: boolean }> {
+  const status = await readJson(fetcher, endpoint.keyUrl, { accept: 'application/json', authorization: `Bearer ${key}` });
+  const data = isRecord(status) && isRecord(status.data) ? status.data : null;
+  const usage = data ? amount(data.usage) : null;
+  const byok = data ? amount(data.byok_usage) : null;
+  if (!data || usage === null || byok === null) refuse('the route key does not report its own and BYOK spend');
+  // Necessary, not sufficient: the spend comparison below is what holds across the mission.
+  return { spend: { usage, byok }, cannotSpend: data.is_free_tier === true || data.limit === 0 };
+}
+
+/** The key's spend at each launch must equal the last one Timon recorded for it
+ * (after the previous turn): any spend, own or BYOK, taints the route until the
+ * daemon restarts or the operator replaces the key. Never stores the key itself. */
+const recordedSpend = new Map<string, KeySpend>();
+const tainted = new Map<string, string>();
+export function routeKeyId(endpoint: ResponsesEndpoint, key: string): string {
+  return createHash('sha256').update(`${endpoint.baseUrl}\0${key}`).digest('hex').slice(0, 16);
+}
+export function resetRouteSpendForTest(): void { recordedSpend.clear(); tainted.clear(); }
+
+function compareSpend(id: string, now: KeySpend, when: string): void {
+  const before = recordedSpend.get(id);
+  if (before && (now.usage !== before.usage || now.byok !== before.byok)) {
+    tainted.set(id, `the route key spent ${when} (own ${before.usage}→${now.usage}, BYOK ${before.byok}→${now.byok})`);
+  }
+  if (!tainted.has(id)) recordedSpend.set(id, now);
+}
 
 /** R3 for a Responses endpoint, fresh at each launch. Never logs or returns the key. */
-export async function inspectResponsesRoute(endpoint: ResponsesEndpoint, model: string, key: string, fetcher: RouteFetch): Promise<RouteEvidence> {
+export async function inspectResponsesRoute(endpoint: ResponsesEndpoint, model: string, key: string, fetcher: RouteFetch): Promise<RouteEvidence & { keyId: string }> {
+  const id = routeKeyId(endpoint, key);
+  const already = tainted.get(id);
+  if (already) refuse(already);
   const models = await readJson(fetcher, endpoint.modelsUrl, { accept: 'application/json' });
   const list = isRecord(models) && Array.isArray(models.data) ? models.data : null;
   if (!list) refuse('route price list has no model data');
@@ -340,14 +409,31 @@ export async function inspectResponsesRoute(endpoint: ResponsesEndpoint, model: 
   }
   const parameters = Array.isArray(row.supported_parameters) ? row.supported_parameters : [];
   if (!parameters.includes('tools')) refuse('the bound model does not declare tool calling');
-  const status = await readJson(fetcher, endpoint.keyUrl, { accept: 'application/json', authorization: `Bearer ${key}` });
-  const data = isRecord(status) && isRecord(status.data) ? status.data : null;
-  // PROPOSED owner criterion: a key that cannot spend (never bought credits, or limit exactly 0).
-  if (!data || !(data.is_free_tier === true || data.limit === 0)) refuse('the route key is not shown unable to spend (free tier or limit 0)');
-  return { family: 'codex-responses', provider: endpoint.id, endpoint: endpoint.baseUrl, model, credential: 'route-key', cost: 'verified-zero', toolCalling: 'verified', dataUse: endpoint.dataUse, policy: STRICT_ROUTE_POLICY_REVISION };
+  const { spend, cannotSpend } = await keySpend(endpoint, key, fetcher);
+  if (!cannotSpend) refuse('the route key is not shown unable to spend (free tier or limit 0)');
+  compareSpend(id, spend, 'between launches');
+  const now = tainted.get(id);
+  if (now) refuse(now);
+  return { family: 'codex-responses', provider: endpoint.id, endpoint: endpoint.baseUrl, model, credential: 'route-key', cost: 'verified-zero', toolCalling: 'verified', dataUse: endpoint.dataUse, policy: STRICT_ROUTE_POLICY_REVISION, keyId: id };
 }
 
-export const defaultRouteFetch: RouteFetch = (url, init) => fetch(url, init);
+/** After the process of a turn ended: the key's spend must not have moved. A move
+ * cannot be undone; it is reported and refuses every later launch on that key. */
+export async function checkResponsesSpendAfter(endpoint: ResponsesEndpoint, key: string, fetcher: RouteFetch): Promise<string | null> {
+  const id = routeKeyId(endpoint, key);
+  try {
+    const { spend } = await keySpend(endpoint, key, fetcher);
+    compareSpend(id, spend, 'during the turn');
+  } catch (error) {
+    tainted.set(id, `the route key spend could not be read after the turn: ${(error as Error).message}`);
+  }
+  return tainted.get(id) ?? null;
+}
+
+export const defaultRouteFetch: RouteFetch = async (url, init) => {
+  const res = await fetch(url, init);
+  return { ok: res.ok, status: res.status, headers: res.headers, body: res.body as ReadableStream<Uint8Array> | null };
+};
 
 // ------------------------------------------------------------------ launch
 
@@ -362,7 +448,8 @@ function fail(problems: string[]): void { if (problems.length) refuse(problems[0
 
 /** R1-R4 at launch. Mutates `env` only for opencode (the route Timon imposes).
  * Returns the evidence and R5's synchronous re-check. */
-export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = defaultDeps): Promise<{ evidence: RouteEvidence; witness: () => void }> {
+export type RouteGrant = { evidence: RouteEvidence; witness: () => void; afterExit?: () => Promise<string | null> };
+export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = defaultDeps): Promise<RouteGrant> {
   switch (input.family) {
     case 'opencode-anonymous-free': {
       const model = opencodeStrictModel(input.model);
@@ -392,8 +479,9 @@ export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = d
         fail(codexConfigProblems(input.env, input.provider));
       };
       check();
-      const evidence = await inspectResponsesRoute(endpoint, model, input.env[input.provider.envKey] ?? '', deps.fetch);
-      return { evidence, witness: check };
+      const key = input.env[input.provider.envKey] ?? '';
+      const { keyId: _keyId, ...evidence } = await inspectResponsesRoute(endpoint, model, key, deps.fetch);
+      return { evidence, witness: check, afterExit: () => checkResponsesSpendAfter(endpoint, key, deps.fetch) };
     }
     case 'codex-openai': {
       const check = () => {

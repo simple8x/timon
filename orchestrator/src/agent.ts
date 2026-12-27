@@ -2848,6 +2848,7 @@ async function spawnMissionProcess(
   });
   // The actual resolved executable and the environment it will receive, not a
   // cached doctor verdict or an earlier host's sign-in. This check is local only.
+  let routeAfterExit: (() => Promise<string | null>) | undefined;
   if (strictWrite) {
     try {
       // The route first: for opencode it is what Timon imposes on this environment,
@@ -2861,6 +2862,7 @@ async function spawnMissionProcess(
       witness();
       route.witness();
       requireStrictFence(launch.fence);
+      routeAfterExit = route.afterExit;
       const e = route.evidence;
       process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ${e.family} provider=${e.provider} endpoint=${e.endpoint} model=${e.model ?? 'default'} credential=${e.credential} cost=${e.cost} tools=${e.toolCalling} policy=${e.policy}\n`);
     } catch (error) { releaseFencePolicy(launch.fence); throw error; }
@@ -2875,6 +2877,16 @@ async function spawnMissionProcess(
     ...(jobRun && jobJoin ? { jobJoin } : {}),
   }) as ChildProcessWithoutNullStreams;
   if (jobRun) watchJobRunLaunch(proc);
+  // A free route's spend is compared again once the process ended (strict-route.ts): a move
+  // cannot be undone, so it is reported and refuses every later launch on that key.
+  if (routeAfterExit) {
+    const after = routeAfterExit;
+    proc.once('exit', () => {
+      void after().then((problem) => {
+        if (problem) process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ROUTE VIOLATION: ${problem}; later launches on this route key are refused\n`);
+      }).catch(() => undefined);
+    });
+  }
   // A CLI that dies at launch (a shebang whose interpreter is missing: exit 127)
   // closes its stdin before the prompt is written. Unheard, the EPIPE of that
   // write — or of any later one (next message, model switch) — is an uncaught
