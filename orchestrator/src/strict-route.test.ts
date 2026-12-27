@@ -1,13 +1,14 @@
 import './test-home.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MissionPreflightRefusedError } from './resources.js';
 import {
   applyOpencodeRoute, auditedEndpoint, codexArgsProblems, codexConfigProblems, codexEnvProblems, inspectResponsesRoute,
   opencodeEnvProblems, opencodeHostProblems, opencodeStrictModel, prepareOpencodeHome, requireRetainingRouteAllowed,
+  billedExtrasProblems, isFreeFamily, markStrictFreeOnly, opencodeHomeProblems, strictFreeOnly, strictRouteArgs,
   readCapped, requireStrictRoute, resetRouteSpendForTest, responsesModel, RESPONSES_ENDPOINTS, STRICT_ROUTE_POLICY_REVISION, type RouteDeps, type RouteFetch,
 } from './strict-route.js';
 
@@ -112,7 +113,7 @@ test('opencode launch: imposed route, evidence, and a re-check that sees changes
   const dir = scratch(), home = scratch();
   try {
     const env: NodeJS.ProcessEnv = { OPENCODE_API_KEY: 'paid' };
-    const route = await requireStrictRoute({ family: 'opencode-anonymous-free', provider: null, model: 'opencode/free', env, args: ['acp'], cwd: dir, missionDir: dir }, deps(home, dir));
+    const route = await requireStrictRoute({ family: 'opencode-anonymous-free', provider: null, model: 'opencode/free', env, args: ['acp'], cwd: dir, missionDir: dir, freeOnly: true }, deps(home, dir));
     assert.equal(route.evidence.credential, 'anonymous');
     assert.equal(route.evidence.cost, 'no-billable-credential');
     assert.equal(route.evidence.policy, STRICT_ROUTE_POLICY_REVISION);
@@ -129,7 +130,7 @@ test('opencode launch: imposed route, evidence, and a re-check that sees changes
 });
 
 test('an unqualified route family is refused', async () => {
-  await refusedAsync(() => requireStrictRoute({ family: null, provider: null, model: 'x', env: {}, args: [], cwd: '/', missionDir: '/' }));
+  await refusedAsync(() => requireStrictRoute({ family: null, provider: null, model: 'x', env: {}, args: [], cwd: '/', missionDir: '/', freeOnly: false }));
 });
 
 // -------------------------------------------------------------------- codex
@@ -191,7 +192,7 @@ test('only an audited Responses endpoint, over https, with one explicit model qu
   env.BACKEND_OPENROUTER_API_KEY = KEY;
   try {
     for (const model of [undefined, '', 'openrouter/auto', 'openrouter/free', `${FREE},paid/model`]) {
-      await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model, env, args: ['--model', String(model)], cwd: dir, missionDir: dir }, deps(dir, dir)));
+      await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model, env, args: ['--model', String(model)], cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir)));
     }
     await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: { ...OR, baseUrl: 'https://api.openai.com/v1' }, model: FREE, env, args: ['--model', FREE], cwd: dir, missionDir: dir }, deps(dir, dir)), /audited/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -258,22 +259,22 @@ test('codex free launch binds model, file, environment and evidence, and the re-
   resetRouteSpendForTest();
   const { env, dir } = codexHome(providerToml());
   env.BACKEND_OPENROUTER_API_KEY = KEY;
-  const args = ['exec', '--json', '--model', FREE, '-'];
+  const args = ['exec', '-c', 'web_search=disabled', '--json', '--model', FREE, '-'];
   try {
     const fetch = fakeFetch({ body: { data: [freeRow] } }, { body: freeKey });
-    const route = await requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir }, deps(dir, dir, fetch));
+    const route = await requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir, fetch));
     assert.equal(route.evidence.provider, 'openrouter');
     assert.equal(route.evidence.model, FREE);
     assert.doesNotThrow(route.witness);
     writeFileSync(join(dir, 'config.toml'), providerToml({ ...OR, baseUrl: 'https://api.openai.com/v1' }));
     refused(route.witness);
     writeFileSync(join(dir, 'config.toml'), providerToml());
-    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args: ['exec', '--model', 'vendor/model-a', '-'], cwd: dir, missionDir: dir }, deps(dir, dir, fetch)), /bound model/);
-    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir }, deps(dir, '', fetch)), /operator/);
+    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args: ['exec', '-c', 'web_search=disabled', '--model', 'vendor/model-a', '-'], cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir, fetch)), /bound model/);
+    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, '', fetch)), /operator/);
     // The default OpenAI route keeps launching, and refuses a provider table it did not bind.
     const builtin = codexHome(`\n${sandbox}`);
     try {
-      const plain = await requireStrictRoute({ family: 'codex-openai', provider: null, model: 'gpt-5.6-sol', env: builtin.env, args: ['exec', '--model', 'gpt-5.6-sol', '-'], cwd: dir, missionDir: dir });
+      const plain = await requireStrictRoute({ family: 'codex-openai', provider: null, model: 'gpt-5.6-sol', env: builtin.env, args: ['exec', '--model', 'gpt-5.6-sol', '-'], cwd: dir, missionDir: dir, freeOnly: false });
       assert.equal(plain.evidence.cost, 'not-claimed');
       writeFileSync(join(builtin.dir, 'config.toml'), providerToml());
       refused(plain.witness);
@@ -295,10 +296,10 @@ test('the key spend is held for the whole mission: any own or BYOK spend after a
   resetRouteSpendForTest();
   const { env, dir } = codexHome(providerToml());
   env.BACKEND_OPENROUTER_API_KEY = KEY;
-  const args = ['exec', '--model', FREE, '-'];
+  const args = ['exec', '-c', 'web_search=disabled', '--model', FREE, '-'];
   let key: unknown = spent(1.5, 0);
   const fetch = fakeFetch({ body: { data: [freeRow] } }, () => ({ body: key }));
-  const launch = () => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir }, deps(dir, dir, fetch));
+  const launch = () => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir, fetch));
   try {
     const first = await launch();
     assert.equal(await first.afterExit!(), null, 'no spend during the turn');
@@ -336,6 +337,56 @@ test('metadata is cut while it streams: the cap is enforced before a full downlo
   await assert.rejects(readCapped(stream('\xff'.repeat(4)).pipeThrough(new TransformStream({ transform(c, ctl) { ctl.enqueue(new Uint8Array([0xff, 0xfe])); } }))));
   const declared: RouteFetch = async () => ({ ok: true, status: 200, headers: { get: (n: string) => (n === 'content-length' ? String(64 * 1024 * 1024) : null) }, body: stream('{}') });
   await refusedAsync(() => inspectResponsesRoute(RESPONSES_ENDPOINTS[0]!, FREE, KEY, declared), /too large/);
+});
+
+test('free-only is durable: the agent route, a mark written at the first free launch, or the operator switch; unreadable ids stay free-only', async () => {
+  const id = `mission-${Date.now()}`;
+  assert.equal(strictFreeOnly(id, 'codex-openai', {}), false);
+  assert.equal(strictFreeOnly(id, 'opencode-anonymous-free', {}), true, 'agent configured on a free route');
+  assert.equal(strictFreeOnly(id, 'codex-responses', {}), true);
+  assert.equal(strictFreeOnly(id, null, { TIMON_STRICT_FREE_ONLY: '1' }), true, 'operator switch');
+  assert.equal(strictFreeOnly('../escape', 'codex-openai', {}), true, 'an id that cannot carry a mark is free-only');
+  markStrictFreeOnly(id);
+  assert.equal(strictFreeOnly(id, 'codex-openai', {}), true, 'once launched free, a fallback to a paid route is refused');
+  refused(() => markStrictFreeOnly('a/b'));
+  assert.ok(isFreeFamily('opencode-anonymous-free') && isFreeFamily('codex-responses') && !isFreeFamily('codex-openai') && !isFreeFamily('claude-anthropic') && !isFreeFamily(null));
+  for (const family of ['codex-openai', 'claude-anthropic', null] as const) {
+    await refusedAsync(() => requireStrictRoute({ family, provider: null, model: 'gpt-5.6-sol', env: {}, args: [], cwd: '/', missionDir: '/', freeOnly: true }), /free-only/);
+  }
+});
+
+test('billed extras: Timon switches hosted web search off for a free Responses route, and nothing may switch it back', () => {
+  const args = strictRouteArgs('codex-responses', ['exec', '--json', '--model', FREE, '-']);
+  assert.deepEqual(args.slice(0, 3), ['exec', '-c', 'web_search=disabled']);
+  assert.deepEqual(billedExtrasProblems(args), []);
+  assert.deepEqual(strictRouteArgs('codex-openai', ['exec', '-']), ['exec', '-'], 'the OpenAI route is left as is');
+  for (const extra of [['--search'], ['-c', 'web_search="live"'], ['-c', 'web_search=cached'], ['--config=web_search=live'], ['-c', 'tools.web_search=true'], ['-c', 'features.web_search_request=true']]) {
+    assert.ok(billedExtrasProblems([...args, ...extra]).length > 0, extra.join(' '));
+  }
+  assert.ok(billedExtrasProblems(['exec', '--model', FREE, '-']).length > 0, 'not switched off');
+});
+
+test('the opencode home of a launch is fresh and its manifest is checked at spawn', { skip: process.platform !== 'linux' }, () => {
+  const dir = scratch();
+  try {
+    const first = prepareOpencodeHome(dir);
+    writeFileSync(join(first, 'data', 'opencode.db'), 'earlier account and sessions');
+    const second = prepareOpencodeHome(dir);
+    assert.notEqual(first, second);
+    assert.ok(!existsSync(first), 'earlier homes are removed');
+    assert.deepEqual(opencodeHomeProblems(second), []);
+    for (const plant of [['config', 'opencode.json'], ['data', 'auth.json'], ['cache', 'models.json'], ['state', 'x']]) {
+      const file = join(second, plant[0]!, plant[1]!);
+      writeFileSync(file, '{}');
+      assert.ok(opencodeHomeProblems(second).length > 0, plant.join('/'));
+      rmSync(file);
+    }
+    writeFileSync(join(second, 'extra'), '');
+    assert.ok(opencodeHomeProblems(second).length > 0);
+    rmSync(join(second, 'extra'));
+    rmSync(join(second, 'cache'), { recursive: true }); symlinkSync(scratch(), join(second, 'cache'));
+    assert.ok(opencodeHomeProblems(second).length > 0, 'a symlinked folder');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('the policy revision names this exact rule set', () => {

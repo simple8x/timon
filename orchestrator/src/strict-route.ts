@@ -16,15 +16,21 @@
  *  R4 A route whose provider may keep prompts only runs on projects the
  *     operator listed for it (`TIMON_STRICT_RETAINING_ROUTE_ROOTS`); none by default.
  *  R5 The bound route is checked again synchronously right before spawn.
+ *  R6 Free-only is durable: a mission whose agent runs on a free route, or that
+ *     once launched on one, or every mission when the operator says so
+ *     (`TIMON_STRICT_FREE_ONLY=1`), launches only on a free route, whatever
+ *     selector (quota fallback, series rule, pool, override) picked the backend.
+ *     No free route left = BLOCKED, never a paid or unclaimed route.
  *
  * Nothing here contacts a model. The only network read is the Responses
  * endpoint's metadata (price list, key status), at launch, never in tests
  * (the fetcher is injected) and never in diagnostics. */
-import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { MissionPreflightRefusedError } from './resources.js';
+import { TIMON_HOME } from './paths.js';
 
 export type StrictRouteFamily = 'codex-openai' | 'claude-anthropic' | 'opencode-anonymous-free' | 'codex-responses';
 
@@ -89,6 +95,30 @@ export const ROUTE_METADATA_MAX_BYTES = 16 * 1024 * 1024;
 export const STRICT_ROUTE_POLICY_REVISION = createHash('sha256')
   .update(JSON.stringify({ v: 1, OPENCODE_ROUTE, OPENCODE_FIXED_FLAGS, RESPONSES_ENDPOINTS, ROUTE_METADATA_TIMEOUT_MS, ROUTE_METADATA_MAX_BYTES }))
   .digest('hex').slice(0, 16);
+
+export const FREE_FAMILIES: ReadonlySet<StrictRouteFamily> = new Set(['opencode-anonymous-free', 'codex-responses']);
+export function isFreeFamily(family: StrictRouteFamily | null | undefined): boolean { return !!family && FREE_FAMILIES.has(family); }
+
+const MISSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** Daemon-only folder (the fence keeps TIMON_HOME from missions): one empty file per free-only mission. */
+function freeOnlyMarker(missionId: string): string | null {
+  return MISSION_ID.test(missionId) ? join(TIMON_HOME, 'strict', 'free-only', missionId) : null;
+}
+/** R6: whether this launch must be on a free route. An unreadable answer is free-only. */
+export function strictFreeOnly(missionId: string, agentFamily: StrictRouteFamily | null, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.TIMON_STRICT_FREE_ONLY === '1' || isFreeFamily(agentFamily)) return true;
+  const marker = freeOnlyMarker(missionId);
+  if (!marker) return true;
+  try { return existsSync(marker); } catch { return true; }
+}
+/** Written before the first free spawn of a mission; never removed by Timon. */
+export function markStrictFreeOnly(missionId: string): void {
+  const marker = freeOnlyMarker(missionId);
+  if (!marker) refuse('mission id cannot carry the free-only mark');
+  mkdirSync(join(TIMON_HOME, 'strict', 'free-only'), { recursive: true, mode: 0o700 });
+  writeFileSync(marker, '', { mode: 0o600 });
+  if (!existsSync(marker)) refuse('the free-only mark of the mission could not be written');
+}
 
 export type RouteEvidence = {
   family: StrictRouteFamily; provider: string; endpoint: string; model: string | null;
@@ -161,18 +191,45 @@ function expectedOpencodeEnv(model: string, home: string): Record<string, string
   };
 }
 
-/** The mission's private opencode home, under the folder the fence granted. */
+const OPENCODE_HOME_DIRS = Object.freeze(['config', 'data', 'cache', 'state']);
+
+/** A FRESH opencode home for this launch, under the folder the fence granted.
+ * The mission can write its home while it runs, so nothing an earlier launch
+ * left (configuration, account, database) is ever read again: the earlier homes
+ * are removed and the new one starts empty. Session continuity across launches
+ * is given up on purpose. */
 export function prepareOpencodeHome(missionDir: string | null | undefined): string {
   if (!missionDir || !isAbsolute(missionDir)) refuse('opencode strict route needs the fenced mission folder');
   const root = realpathSync(missionDir);
-  const home = join(root, 'timon-strict-opencode');
-  for (const dir of [home, ...['config', 'data', 'cache', 'state'].map((name) => join(home, name))]) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const st = lstatSync(dir);
-    if (!st.isDirectory() || st.isSymbolicLink()) refuse('opencode strict home is not a plain folder');
-  }
-  if (realpathSync(home) !== home || !within(root, home)) refuse('opencode strict home escapes the mission folder');
+  const base = join(root, 'timon-strict-opencode');
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  const st = lstatSync(base);
+  if (!st.isDirectory() || st.isSymbolicLink() || realpathSync(base) !== base) refuse('opencode strict home is not a plain folder');
+  for (const old of readdirSync(base)) rmSync(join(base, old), { recursive: true, force: true });
+  if (readdirSync(base).length) refuse('an earlier opencode strict home could not be removed');
+  const home = join(base, randomUUID());
+  mkdirSync(home, { mode: 0o700 });
+  for (const name of OPENCODE_HOME_DIRS) mkdirSync(join(home, name), { mode: 0o700 });
+  const problems = opencodeHomeProblems(home);
+  if (problems.length || !within(root, home)) refuse(problems[0] ?? 'opencode strict home escapes the mission folder');
   return home;
+}
+
+/** The manifest of a home at spawn: exactly the four folders, plain and empty. */
+export function opencodeHomeProblems(home: string): string[] {
+  try {
+    const st = lstatSync(home);
+    if (!st.isDirectory() || st.isSymbolicLink() || realpathSync(home) !== home) return ['opencode strict home is not a plain folder'];
+    const entries = readdirSync(home).sort();
+    if (JSON.stringify(entries) !== JSON.stringify([...OPENCODE_HOME_DIRS].sort())) return ['opencode strict home holds something Timon did not create'];
+    for (const name of OPENCODE_HOME_DIRS) {
+      const dir = join(home, name);
+      const sub = lstatSync(dir);
+      if (!sub.isDirectory() || sub.isSymbolicLink()) return [`opencode strict ${name} folder is not a plain folder`];
+      if (readdirSync(dir).length) return [`opencode strict ${name} folder is not empty at spawn`];
+    }
+    return [];
+  } catch { return ['opencode strict home cannot be inspected']; }
 }
 
 /** R2 applied: every OPENCODE_* and XDG_* the process would get is replaced. */
@@ -202,6 +259,31 @@ const CODEX_ROUTE_FLAGS = new Set(['--profile', '-p', '--oss', '--local-provider
 /** Route-changing variables of the default OpenAI provider (codex reads them itself). */
 const OPENAI_ROUTE_ENV = ['OPENAI_BASE_URL', 'OPENAI_API_BASE', 'CODEX_OSS_BASE_URL', 'CODEX_OSS_PORT'];
 const OTHER_SCOPE_KEYS = ['OPENAI_API_KEY', 'CODEX_API_KEY'];
+
+/** Billed extras a free route must not carry: codex's hosted web search. */
+const WEB_SEARCH_OFF = 'web_search=disabled';
+export function strictRouteArgs(family: StrictRouteFamily | null, args: readonly string[]): string[] {
+  if (family !== 'codex-responses') return [...args];
+  const at = args.indexOf('exec');
+  if (at < 0) return [...args];
+  return [...args.slice(0, at + 1), '-c', WEB_SEARCH_OFF, ...args.slice(at + 1)];
+}
+export function billedExtrasProblems(args: readonly string[]): string[] {
+  const problems: string[] = [];
+  let off = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--search' || arg.startsWith('--search=')) problems.push('codex hosted web search is billed separately');
+    const value = arg === '-c' || arg === '--config' ? args[i + 1] ?? '' : arg.startsWith('--config=') ? arg.slice('--config='.length) : null;
+    if (value !== null && /^web_search\s*=/.test(value)) {
+      if (value.replace(/\s+/g, '').replace(/"/g, '') === WEB_SEARCH_OFF) off = true;
+      else problems.push('codex hosted web search is billed separately');
+    }
+    if (value !== null && /^(tools\.web_search|features\.web_search)/.test(value)) problems.push('codex hosted web search is billed separately');
+  }
+  if (!off) problems.push('codex hosted web search is not switched off');
+  return problems;
+}
 
 export function codexArgsProblems(args: readonly string[]): string[] {
   const problems: string[] = [];
@@ -440,6 +522,8 @@ export const defaultRouteFetch: RouteFetch = async (url, init) => {
 export type RouteLaunch = {
   family: StrictRouteFamily | null; model: string | null | undefined; env: NodeJS.ProcessEnv; args: readonly string[];
   cwd: string | null | undefined; missionDir: string | null | undefined; provider: CodexProviderConfig | null;
+  /** R6 (`strictFreeOnly`): this launch must be on a free route. */
+  freeOnly: boolean;
 };
 export type RouteDeps = { fetch: RouteFetch; home: () => string; platform: NodeJS.Platform; retainingRoots: () => string };
 const defaultDeps: RouteDeps = { fetch: defaultRouteFetch, home: homedir, platform: process.platform, retainingRoots: () => process.env.TIMON_STRICT_RETAINING_ROUTE_ROOTS ?? '' };
@@ -450,6 +534,9 @@ function fail(problems: string[]): void { if (problems.length) refuse(problems[0
  * Returns the evidence and R5's synchronous re-check. */
 export type RouteGrant = { evidence: RouteEvidence; witness: () => void; afterExit?: () => Promise<string | null> };
 export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = defaultDeps): Promise<RouteGrant> {
+  if (input.freeOnly !== false && !isFreeFamily(input.family)) {
+    refuse('this mission is free-only: a route that claims no free cost is never taken, a free route must be available (none = blocked)');
+  }
   switch (input.family) {
     case 'opencode-anonymous-free': {
       const model = opencodeStrictModel(input.model);
@@ -459,11 +546,13 @@ export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = d
       const home = prepareOpencodeHome(input.missionDir);
       applyOpencodeRoute(input.env, model, home);
       fail(opencodeEnvProblems(input.env, model, home));
+      fail(opencodeHomeProblems(home));
       const evidence: RouteEvidence = { family: input.family, provider: OPENCODE_ROUTE.provider, endpoint: 'opencode-builtin', model, credential: 'anonymous', cost: 'no-billable-credential', toolCalling: 'not-claimed', dataUse: OPENCODE_ROUTE.dataUse, policy: STRICT_ROUTE_POLICY_REVISION };
       return { evidence, witness: () => {
         fail(opencodeHostProblems(deps.home(), deps.platform));
         fail(opencodeArgsProblems(input.args));
         fail(opencodeEnvProblems(input.env, model, home));
+        fail(opencodeHomeProblems(home));
       } };
     }
     case 'codex-responses': {
@@ -471,15 +560,18 @@ export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = d
       if (!endpoint || !input.provider) refuse('the Responses endpoint is not an audited free route');
       const model = responsesModel(endpoint, input.model);
       requireRetainingRouteAllowed(input.cwd, deps.retainingRoots());
+      const key = input.env[input.provider.envKey] ?? '';
+      const keyId = routeKeyId(endpoint, key);
       const check = () => {
         fail(codexArgsProblems(input.args));
+        fail(billedExtrasProblems(input.args));
+        if (routeKeyId(endpoint, input.env[input.provider!.envKey] ?? '') !== keyId) refuse('the route key changed after the preflight');
         const models = codexModelArgs(input.args);
         if (models.length !== 1 || models[0] !== model) refuse('the codex launch does not pass exactly the bound model');
         fail(codexEnvProblems(input.env, input.provider));
         fail(codexConfigProblems(input.env, input.provider));
       };
       check();
-      const key = input.env[input.provider.envKey] ?? '';
       const { keyId: _keyId, ...evidence } = await inspectResponsesRoute(endpoint, model, key, deps.fetch);
       return { evidence, witness: check, afterExit: () => checkResponsesSpendAfter(endpoint, key, deps.fetch) };
     }

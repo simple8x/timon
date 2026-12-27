@@ -162,7 +162,7 @@ import { endMarkedProcesses, leftoverOpsFor, markPrefix, MISSION_MARK, missionMa
 import { closeLaunchSeal, openLaunchSeal } from './backends/launch-seal.js';
 import { assertSpawnPinned, buildSealedSpawn } from './backends/sealed-spawn.js';
 import { requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
-import { requireStrictRoute } from './strict-route.js';
+import { isFreeFamily, markStrictFreeOnly, requireStrictRoute, strictFreeOnly, strictRouteArgs } from './strict-route.js';
 import { parkProviderScratch } from './backends/provider-scratch.js';
 import { packageCacheEnv } from './backends/package-cache-env.js';
 import { launchBackendName, launchForMission, replaceMissionLaunch, resolveLaunchBackend } from './backends/account-launch.js';
@@ -2667,6 +2667,8 @@ async function spawnMissionProcess(
   const strictWrite = strictWriteRequired(readOnlySource(source));
   const spec: SpawnResult = await buildSealedSpawn(backend, spawnOpts, seal,
     readOnlyCommands && ((built) => scopedReadOnlySpawn(built, readOnlyCommands, missionId, seal, cfg.cwd)));
+  // Billed extras a free route must not carry, imposed before the launch is wrapped (strict-route.ts).
+  if (strictWrite) spec.args = strictRouteArgs(strictRouteBinding(backend.name)?.family ?? null, spec.args);
 
   // child_process.spawn (not node-pty): the CLI must not detect a TTY on
   // stdin or it falls into interactive mode. Piped stdio gives us the
@@ -2854,10 +2856,16 @@ async function spawnMissionProcess(
       // The route first: for opencode it is what Timon imposes on this environment,
       // which the provider check below then reads (strict-route.ts).
       const bound = strictRouteBinding(backend.name);
+      // R6: whatever selector picked this backend (fallback, series rule, pool, override), a
+      // free-only mission launches on a free route or not at all.
+      let agentBackend: string | null = null;
+      try { agentBackend = getBackend(loadConfig(agentName).backend ?? null).name; } catch { agentBackend = null; }
+      const freeOnly = strictFreeOnly(missionId, agentBackend ? strictRouteBinding(agentBackend)?.family ?? null : null);
       const route = await requireStrictRoute({
         family: bound?.family ?? null, provider: bound?.provider ?? null, model: spawnOpts.cfg.model,
-        env: procEnv, args: spec.args, cwd: cwd ?? null, missionDir: tmpDir,
+        env: procEnv, args: spec.args, cwd: cwd ?? null, missionDir: tmpDir, freeOnly,
       });
+      if (isFreeFamily(route.evidence.family)) markStrictFreeOnly(missionId);
       const witness = await requireStrictProvider(backend.name, backendBin, procEnv);
       witness();
       route.witness();
