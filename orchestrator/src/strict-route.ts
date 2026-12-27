@@ -115,6 +115,7 @@ export function requireRetainingRouteAllowed(cwd: string | null | undefined, roo
 // ---------------------------------------------------------------- opencode
 
 export function opencodeStrictModel(model: string | null | undefined): string {
+  // portability: a model slug `<provider>/<model>`, not a path
   if (typeof model !== 'string' || !PLAIN_MODEL.test(model) || !model.startsWith(`${OPENCODE_ROUTE.provider}/`) || model.includes('{')) {
     refuse('opencode strict route needs an explicit model of its own anonymous provider (opencode/<model>)');
   }
