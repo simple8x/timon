@@ -1,3 +1,4 @@
+import { importLegacyFreeOnlyMarks } from './free-only-legacy.js';
 import { migrateTodoOutcomeColumns } from './todo-outcome-migration.js';
 import { backfillWakeParentsOnce } from './wake-parent-backfill.js';
 import { migrateSeriesLanding } from './series-landing-schema.js';
@@ -212,16 +213,17 @@ let missionProjectResolver: MissionProjectResolver = taskColumnOnly;
  *  present or future, can change a task's or mission's LLM without recording the request, and
  *  a failed write changes nothing. Without a policy installed nothing launches (db alone). */
 export type RoutePolicy = {
-  /** `model` null: the agent's own model (`agentName`) applies. */
-  backendFree(backend: string, model: string | null, agentName: string | null): boolean;
+  /** `backend` null: the agent's own; `model` null: the agent's own (`agentName`). */
+  backendFree(backend: string | null, model: string | null, agentName: string | null): boolean;
   agentFree(agentName: string): boolean;
 };
 let routePolicy: RoutePolicy | null = null;
 const text = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
 function askBackendFree(backend: unknown, model: unknown, agent: unknown): number {
-  const name = text(backend);
-  if (!name || !routePolicy) return 0;
-  try { return routePolicy.backendFree(name, text(model), text(agent)) ? 1 : 0; }
+  // A model override alone asks for a route too: the agent's backend on that model.
+  const name = text(backend), slug = text(model);
+  if ((!name && !slug) || !routePolicy) return 0;
+  try { return routePolicy.backendFree(name, slug, text(agent)) ? 1 : 0; }
   catch { return 1; } // cannot tell: free-only (fail closed)
 }
 function askAgentFree(agent: unknown): number {
@@ -2964,6 +2966,7 @@ if (!taskCols.includes('free_only')) db.exec(`ALTER TABLE tasks ADD COLUMN free_
 if (!(db.prepare(`PRAGMA table_info(missions)`).all() as { name: string }[]).some((c) => c.name === 'free_only')) {
   db.exec(`ALTER TABLE missions ADD COLUMN free_only INTEGER NOT NULL DEFAULT 0`);
 }
+db.exec(`CREATE TABLE IF NOT EXISTS free_only_legacy (kind TEXT NOT NULL CHECK (kind IN ('mission', 'task')), id TEXT NOT NULL, PRIMARY KEY (kind, id))`);
 db.function('timon_backend_free', { deterministic: false }, (backend: unknown, model: unknown, agent: unknown) => askBackendFree(backend, model, agent));
 db.function('timon_agent_free', { deterministic: false }, (agent: unknown) => askAgentFree(agent));
 const TASK_OF_MISSION_META = `CASE WHEN json_valid(NEW.source_meta) THEN json_extract(NEW.source_meta, '$.task_id') END`;
@@ -2978,13 +2981,22 @@ CREATE TRIGGER free_only_sticky_mission BEFORE UPDATE OF free_only ON missions
   BEGIN SELECT RAISE(ABORT, 'free_only cannot be cleared'); END;
 DROP TRIGGER IF EXISTS free_only_task_insert;
 CREATE TRIGGER free_only_task_insert AFTER INSERT ON tasks
-  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name) OR timon_agent_free(NEW.agent_name))
+  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name) OR timon_agent_free(NEW.agent_name)
+    OR EXISTS (SELECT 1 FROM free_only_legacy WHERE kind = 'task' AND id = NEW.id)
+    OR EXISTS (SELECT 1 FROM tasks WHERE id = NEW.parent_task_id AND free_only = 1)
+    OR EXISTS (SELECT 1 FROM missions WHERE id = NEW.creator_mission_id AND free_only = 1))
   BEGIN UPDATE tasks SET free_only = 1 WHERE id = NEW.id; END;
 DROP TRIGGER IF EXISTS free_only_task_route;
 CREATE TRIGGER free_only_task_route AFTER UPDATE OF backend_override, model_override, agent_name ON tasks
   WHEN NEW.free_only = 0 AND (timon_backend_free(OLD.backend_override, OLD.model_override, OLD.agent_name)
     OR timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name)
     OR timon_agent_free(OLD.agent_name) OR timon_agent_free(NEW.agent_name))
+  BEGIN UPDATE tasks SET free_only = 1 WHERE id = NEW.id; END;
+DROP TRIGGER IF EXISTS free_only_task_lineage;
+CREATE TRIGGER free_only_task_lineage AFTER UPDATE OF parent_task_id, creator_mission_id ON tasks
+  WHEN NEW.free_only = 0 AND (
+    EXISTS (SELECT 1 FROM tasks WHERE id = NEW.parent_task_id AND free_only = 1)
+    OR EXISTS (SELECT 1 FROM missions WHERE id = NEW.creator_mission_id AND free_only = 1))
   BEGIN UPDATE tasks SET free_only = 1 WHERE id = NEW.id; END;
 DROP TRIGGER IF EXISTS free_only_task_to_mission;
 CREATE TRIGGER free_only_task_to_mission AFTER UPDATE OF free_only, mission_id ON tasks
@@ -2993,7 +3005,21 @@ CREATE TRIGGER free_only_task_to_mission AFTER UPDATE OF free_only, mission_id O
 DROP TRIGGER IF EXISTS free_only_mission_insert;
 CREATE TRIGGER free_only_mission_insert AFTER INSERT ON missions
   WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override, NEW.model_override, NEW.agent_name) OR timon_agent_free(NEW.agent_name)
-    OR EXISTS (SELECT 1 FROM tasks WHERE id = ${TASK_OF_MISSION_META} AND free_only = 1))
+    OR EXISTS (SELECT 1 FROM tasks WHERE id = ${TASK_OF_MISSION_META} AND free_only = 1)
+    OR EXISTS (SELECT 1 FROM free_only_legacy WHERE (kind = 'mission' AND id = NEW.id) OR (kind = 'task' AND id = ${TASK_OF_MISSION_META}))
+    OR EXISTS (SELECT 1 FROM missions WHERE free_only = 1 AND id IN (
+       NEW.parent_mission_id, NEW.forked_from,
+       CASE WHEN json_valid(NEW.source_meta) THEN json_extract(NEW.source_meta,'$.parent_mission_id') END,
+       CASE WHEN NEW.source_channel = 'fork' AND json_valid(NEW.source_meta) THEN json_extract(NEW.source_meta,'$.from') END)))
+  BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.id; END;
+DROP TRIGGER IF EXISTS free_only_mission_lineage;
+CREATE TRIGGER free_only_mission_lineage AFTER UPDATE OF parent_mission_id, forked_from, task_id, source_meta ON missions
+  WHEN NEW.free_only = 0 AND (
+    EXISTS (SELECT 1 FROM missions WHERE free_only = 1 AND id IN (
+       NEW.parent_mission_id, NEW.forked_from,
+       CASE WHEN json_valid(NEW.source_meta) THEN json_extract(NEW.source_meta,'$.parent_mission_id') END,
+       CASE WHEN NEW.source_channel = 'fork' AND json_valid(NEW.source_meta) THEN json_extract(NEW.source_meta,'$.from') END))
+    OR EXISTS (SELECT 1 FROM tasks WHERE free_only = 1 AND id IN (NEW.task_id, ${TASK_OF_MISSION_META})))
   BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.id; END;
 DROP TRIGGER IF EXISTS free_only_mission_route;
 CREATE TRIGGER free_only_mission_route AFTER UPDATE OF backend_override, model_override, agent_name ON missions
@@ -3002,6 +3028,26 @@ CREATE TRIGGER free_only_mission_route AFTER UPDATE OF backend_override, model_o
     OR timon_agent_free(OLD.agent_name) OR timon_agent_free(NEW.agent_name))
   BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.id; END;
 `);
+// Marks an earlier release wrote as files: imported before any statement below can run.
+importLegacyFreeOnlyMarks(db, TIMON_HOME);
+function backfillFreeLineage(): void {
+  db.transaction(() => {
+    let changed: number;
+    do {
+      changed = db.prepare(`UPDATE tasks SET free_only=1 WHERE free_only=0 AND (
+        parent_task_id IN (SELECT id FROM tasks WHERE free_only=1)
+        OR creator_mission_id IN (SELECT id FROM missions WHERE free_only=1))`).run().changes;
+      changed += db.prepare(`UPDATE missions SET free_only=1 WHERE free_only=0 AND (
+        parent_mission_id IN (SELECT id FROM missions WHERE free_only=1)
+        OR forked_from IN (SELECT id FROM missions WHERE free_only=1)
+        OR task_id IN (SELECT id FROM tasks WHERE free_only=1)
+        OR CASE WHEN json_valid(source_meta) THEN json_extract(source_meta,'$.task_id') END IN (SELECT id FROM tasks WHERE free_only=1)
+        OR CASE WHEN json_valid(source_meta) THEN json_extract(source_meta,'$.parent_mission_id') END IN (SELECT id FROM missions WHERE free_only=1)
+        OR CASE WHEN source_channel='fork' AND json_valid(source_meta) THEN json_extract(source_meta,'$.from') END IN (SELECT id FROM missions WHERE free_only=1))`).run().changes;
+    } while (changed);
+  }).immediate();
+}
+backfillFreeLineage();
 const markTaskFreeOnlyStmt = db.prepare(`UPDATE tasks SET free_only = 1 WHERE id = ? AND free_only = 0`);
 const markMissionFreeOnlyStmt = db.prepare(`UPDATE missions SET free_only = 1 WHERE id = ? AND free_only = 0`);
 const recordTaskRequestStmt = db.prepare(`UPDATE tasks SET free_only = 1 WHERE id = ? AND free_only = 0 AND timon_backend_free(?, ?, ?)`);
@@ -3013,6 +3059,7 @@ export function setRoutePolicy(policy: RoutePolicy | null): void {
     AND (timon_backend_free(backend_override, model_override, agent_name) OR timon_agent_free(agent_name))`);
   db.exec(`UPDATE missions SET free_only = 1 WHERE free_only = 0 AND ended_at IS NULL
     AND (timon_backend_free(backend_override, model_override, agent_name) OR timon_agent_free(agent_name))`);
+  backfillFreeLineage();
 }
 // One row per integration branch of a repository. The branch is created here
 // (state 'branch'); the later steps of the pull request pipeline fill the PR
@@ -5032,8 +5079,8 @@ function blockOnInterruption(
 
 // ── mission prepared statements ───────────────────────────────────────────────
 const insertMissionStmt = db.prepare(
-  `INSERT INTO missions (id, agent_name, mission, status, started_at, source_channel, source_meta, owner_user_id, trace_id, workflow_run_id, workflow_node_id)
-   VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+  `INSERT INTO missions (id, agent_name, mission, status, started_at, source_channel, source_meta, owner_user_id, trace_id, workflow_run_id, workflow_node_id, free_only)
+   VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
 );
 const setMissionOwnerStmt = db.prepare(`UPDATE missions SET owner_user_id = ? WHERE id = ?`);
 const assignUnownedMissionsStmt = db.prepare(
@@ -7812,8 +7859,8 @@ export const dbApi = {
   recordTaskRouteRequest(taskId: string, backend: string | null, model: string | null, agentName: string | null): void {
     if (backend) recordTaskRequestStmt.run(taskId, backend, model, agentName);
   },
-  markTaskFreeOnly(taskId: string): void { markTaskFreeOnlyStmt.run(taskId); },
-  markMissionFreeOnly(missionId: string): void { markMissionFreeOnlyStmt.run(missionId); },
+  markTaskFreeOnly(taskId: string): void { if (markTaskFreeOnlyStmt.run(taskId).changes) backfillFreeLineage(); },
+  markMissionFreeOnly(missionId: string): void { if (markMissionFreeOnlyStmt.run(missionId).changes) backfillFreeLineage(); },
   getTaskByMission(missionId: string): TaskRow | undefined {
     return getTaskByMissionStmt.get(missionId) as TaskRow | undefined;
   },
@@ -8869,6 +8916,7 @@ export const dbApi = {
     ownerUserId?: string | null,
     traceId?: string | null,
     workflow?: { runId: string; nodeId: string | null } | null,
+    freeOnly = false,
   ): void {
     insertMissionStmt.run(
       id,
@@ -8881,6 +8929,7 @@ export const dbApi = {
       traceId ?? id,
       workflow?.runId ?? null,
       workflow?.nodeId ?? null,
+      freeOnly ? 1 : 0,
     );
     dbApi.indexMissionPrompt(id, mission, Date.now());
   },

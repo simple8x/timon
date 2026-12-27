@@ -18,11 +18,14 @@
  * WHERE it is enforced: every inference entry of the daemon calls `requireFreeOnlyInference`
  * or the launch route gate (agent.ts launch and turn, summary.ts one-shots, sub-agent prompts,
  * native compaction). Nothing is sent when the policy cannot be read. */
+import { agentModelOn } from './agent-config.js';
 import { MissionPreflightRefusedError } from './resources.js';
 import { isFreeFamily, isProvenFreeFamily, type StrictRouteFamily } from './strict-route.js';
 
-export type InferenceScope = { agentName?: string | null; missionId?: string | null; taskId?: string | null };
-type Row = { free_only?: number | null; backend_override?: string | null; model_override?: string | null };
+/** A backend and model someone is about to run, or asked to. */
+export type Route = { backend: string | null; model: string | null };
+export type InferenceScope = { agentName?: string | null; missionId?: string | null; taskId?: string | null; route?: Route | null; inheritedFreeOnly?: boolean; parentMissionIds?: string[] };
+type Row = { free_only?: number | null; backend_override?: string | null; model_override?: string | null; agent_name?: string | null; parent_mission_id?: string | null; forked_from?: string | null; parent_task_id?: string | null; creator_mission_id?: string | null; task_id?: string | null; parentMissionIds?: string[] };
 export type PolicyReaders = {
   /** The agent's own backend and model. */
   agentRoute(agentName: string): { backend: string | null; model: string | null } | null;
@@ -48,22 +51,88 @@ export function backendAsksFree(backend: string, model: string | null | undefine
   return routeAsksFree(read.familyOf(backend), model);
 }
 
+/** Free-only opencode is Linux-only. Do not inherit broad system families:
+ * NODE_OPTIONS and npm_config_* can load code or credentials; proxy/SSH/DBUS
+ * pointers can expose another credential route. XDG gets a fresh explicit
+ * route home from strict-route.ts. Mission identity is added separately. */
+export function anonymousFreeProcessEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = {};
+  for (const key of ['PATH','HOME','LANG','LC_ALL','LC_CTYPE','TMPDIR']) {
+    if (source[key] !== undefined) result[key] = source[key];
+  }
+  return result;
+}
+
+/** THE route a row runs on: its overrides over its agent's configuration. The agent's model
+ * only goes with the agent's own backend (`agentModelOn`, the rule every launch applies). */
+export function effectiveRoute(agent: Route | null, row: { backend_override?: string | null; model_override?: string | null } = {}): Route {
+  const backend = row.backend_override || agent?.backend || null;
+  const own = agent ? agentModelOn({ backend: (agent.backend ?? undefined) as never, model: agent.model ?? undefined }, row.backend_override) : null;
+  return { backend, model: row.model_override || own || null };
+}
+
+/** A route that may be taken under free-only: proven free, on a model of that route's own provider. */
+export function isProvenFreeRoute(family: StrictRouteFamily | null, model: string | null | undefined): boolean {
+  return isProvenFreeFamily(family) && routeAsksFree(family, model);
+}
+
 export function freeOnlyFor(scope: InferenceScope, env: NodeJS.ProcessEnv = process.env, read: PolicyReaders | null = readers): boolean {
-  if (env.TIMON_STRICT_FREE_ONLY === '1') return true;
+  if (env.TIMON_STRICT_FREE_ONLY === '1' || scope.inheritedFreeOnly) return true;
   if (!read) return true;
   try {
-    const agent = scope.agentName ? read.agentRoute(scope.agentName) : null;
-    const free = (backend: string | null | undefined, model: string | null | undefined) =>
-      !!backend && routeAsksFree(read.familyOf(backend), model ?? agent?.model ?? null);
-    const marked = (row: Row | null) => !!row && (row.free_only === 1 || free(row.backend_override, row.model_override));
-    if (agent && free(agent.backend, agent.model)) return true;
-    const mission = scope.missionId ? read.mission(scope.missionId) : null;
-    if (marked(mission)) return true;
-    for (const taskId of new Set([scope.taskId, mission?.task_id].filter((id): id is string => !!id))) {
-      if (marked(read.task(taskId))) return true;
+    const agentOf = (name: string | null | undefined) => (name ? read.agentRoute(name) : null);
+    const agent = agentOf(scope.agentName);
+    // Asking is read widely: a model named on the agent counts even where the backend is overridden.
+    const free = (own: Route | null, backend: string | null | undefined, model: string | null | undefined) => {
+      const route = backend || own?.backend;
+      return !!route && routeAsksFree(read.familyOf(route), model || own?.model || null);
+    };
+    // Any stored value other than 0 (or an absent column) keeps the row free-only.
+    const marked = (row: Row | null) => {
+      if (!row) return false;
+      if (row.free_only !== undefined && row.free_only !== 0) return true;
+      const own = row.agent_name ? agentOf(row.agent_name) : agent;
+      return free(own, row.backend_override, row.model_override);
+    };
+    if (agent && free(agent, null, null)) return true;
+    if (scope.route && free(agent, scope.route.backend, scope.route.model)) return true;
+    // Follow the causal lineage, not just the selected agent. Fork/delegation
+    // and pipeline children retain the same cost restriction.
+    const pending: { kind: 'mission' | 'task'; id: string; ancestor: boolean }[] = [];
+    if (scope.missionId) pending.push({ kind: 'mission', id: scope.missionId, ancestor: false });
+    if (scope.taskId) pending.push({ kind: 'task', id: scope.taskId, ancestor: false });
+    for (const id of scope.parentMissionIds ?? []) pending.push({ kind: 'mission', id, ancestor: true });
+    const seen = new Set<string>();
+    let steps = 0;
+    while (pending.length) {
+      if (++steps > 256) return true;
+      const node = pending.pop()!;
+      const key = node.kind + ':' + node.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = node.kind === 'mission' ? read.mission(node.id) : read.task(node.id);
+      if (!row) { if (node.ancestor) return true; continue; }
+      if (row.agent_name && free(agentOf(row.agent_name), null, null)) return true;
+      if (marked(row)) return true;
+      for (const id of [row.parent_mission_id, row.forked_from, row.creator_mission_id, ...(row.parentMissionIds ?? [])]) {
+        if (id) pending.push({ kind: 'mission', id, ancestor: true });
+      }
+      for (const id of [row.parent_task_id, row.task_id]) {
+        if (id) pending.push({ kind: 'task', id, ancestor: true });
+      }
     }
     return false;
   } catch { return true; }
+}
+
+/** Under a free-only scope, `route` must be proven free; refused before anything is created,
+ * rebound, started or sent. */
+export function requireFreeOnlyRoute(scope: InferenceScope, family: StrictRouteFamily | null, route: Route, what: string): boolean {
+  const freeOnly = freeOnlyFor({ ...scope, route });
+  if (freeOnly && !isProvenFreeRoute(family, route.model)) {
+    throw new MissionPreflightRefusedError(`free-only ${what}: ${route.backend ?? 'default backend'}/${route.model ?? 'default model'} is not proven free before each request; nothing is sent`);
+  }
+  return freeOnly;
 }
 
 /** Every inference call: under free-only, only a route proven free before any request. */

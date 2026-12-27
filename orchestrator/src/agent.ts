@@ -161,9 +161,9 @@ import { missionProcessDir, trackMissionProcess } from './host/mission-processes
 import { endMarkedProcesses, leftoverOpsFor, markPrefix, MISSION_MARK, missionMarkPrefix, newMissionMark } from './host/mission-leftovers.js';
 import { closeLaunchSeal, openLaunchSeal } from './backends/launch-seal.js';
 import { assertSpawnPinned, buildSealedSpawn } from './backends/sealed-spawn.js';
-import { declaredRouteFamily, requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
+import { declaredRouteFamily, requireFreeProvider, requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
 import { isProvenFreeFamily, requireStrictRoute, strictRouteArgs } from './strict-route.js';
-import { backendAsksFree, freeOnlyFor, requireFreeOnlyInference, setFreeOnlyReaders } from './free-only-policy.js';
+import { anonymousFreeProcessEnv, backendAsksFree, effectiveRoute, freeOnlyFor, requireFreeOnlyRoute, setFreeOnlyReaders, type InferenceScope, type Route } from './free-only-policy.js';
 import { parkProviderScratch } from './backends/provider-scratch.js';
 import { packageCacheEnv } from './backends/package-cache-env.js';
 import { launchBackendName, launchForMission, replaceMissionLaunch, resolveLaunchBackend } from './backends/account-launch.js';
@@ -501,6 +501,8 @@ export type RunningAgent = {
    *  mission (`switchMissionBackend`). Its exit must neither finish the mission
    *  nor publish `mission_complete`: the thread continues on another CLI. */
   switching?: boolean;
+  /** The process was started on an imposed free route (free-only-policy.ts). */
+  freeRoute?: boolean;
   /** A steer stopped the running turn to open the next one with its
    *  instruction (`steerMission`). The `result` that closes the stopped turn
    *  publishes `turn_complete` with `outcome: 'cancelled'` and clears it: the
@@ -2271,6 +2273,16 @@ export async function spawnAgent(
   const ownerUserId = ownerForSpawn({ ownerUserId: opts.ownerUserId, sourceChannel: source?.channel });
   assertAccountMayAct(ownerUserId);
   const browserCfg = loadConfig(agentName);
+  // Free-only is decided on the route this launch would take, before a row, a session or a process exists.
+  const asked = effectiveRoute(agentRouteOf(agentName), { backend_override: opts.backendOverride, model_override: opts.modelOverride });
+  const meta = source?.meta && typeof source.meta === 'object' ? source.meta as Record<string, unknown> : {};
+  const parents = [opts.parentMissionId,
+    source?.channel === 'fork' && typeof meta.from === 'string' ? meta.from : null,
+    typeof meta.parent_mission_id === 'string' ? meta.parent_mission_id : null,
+  ].filter((id): id is string => typeof id === 'string' && !!id);
+  const taskId = taskIdOfSource(source);
+  const free = requireFreeRoute({ agentName, taskId, parentMissionIds: parents }, asked, 'mission');
+  if (free && taskId) dbApi.markTaskFreeOnly(taskId);
   const workflowRun = opts.workflow ? dbApi.getWorkflowRun(opts.workflow.runId) : null;
   const workflow = workflowRun ? dbApi.getWorkflow(workflowRun.workflow_id) : null;
   const workflowVersion = workflowRun ? dbApi.getWorkflowVersion(workflowRun.workflow_id, workflowRun.version) : null;
@@ -2303,6 +2315,7 @@ export async function spawnAgent(
     ownerUserId,
     opts.traceId ?? null,
     opts.workflow ?? null,
+    free,
   );
   dbApi.setMissionBrowserProfile(missionId, browserProfile?.id ?? null);
   if (typeof opts.title === 'string' && opts.title.trim()) {
@@ -2421,6 +2434,7 @@ type MissionLaunch = {
   missionToken: string;
   fence: MissionFenceOutcome | null;
   uploadScope: MissionUploadScope | null;
+  freeRoute: boolean;
 };
 
 /** The mission's attachments folder, made if missing; `null` when the home refuses it, the fence then leaving it closed. */
@@ -2752,7 +2766,11 @@ async function spawnMissionProcess(
   // is called from tests that must not fill `secret_access`. inheritEnv
   // skips the vault entirely, same as missionEnv.
   // Skip resolution itself: even opening a one-use binding would spend it.
-  const skipSecrets = readOnly || untrusted || inheritEnvEnabled();
+  // Whatever selector picked this backend (fallback, series rule, pool, override), a free-only
+  // launch takes a route proven free or none (free-only-policy.ts).
+  const freeOnly = freeOnlyFor({ agentName, missionId, route: { backend: backend.name, model: spawnOpts.cfg.model ?? null } });
+  // No vault value, provider variable or daemon variable rides along: none could be shown not to bill.
+  const skipSecrets = freeOnly || readOnly || untrusted || inheritEnvEnabled();
   // What the user typed for THIS mission (`secret_request`, no grant) lies over
   // the vault slice; a `once` value is destroyed once it entered the environment.
   const requested = skipSecrets ? null : requestedSecretsFor(missionId);
@@ -2789,7 +2807,8 @@ async function spawnMissionProcess(
     node,
   });
   // A native build started in place of its npm launcher (C1 `npmNative`) gets what the launcher gave it.
-  const procEnv = withNpmNativeEnv(launchEnv, backendBin) ?? launchEnv;
+  const nativeEnv = withNpmNativeEnv(launchEnv, backendBin) ?? launchEnv;
+  const procEnv = freeOnly ? freeOnlyEnv(nativeEnv, { missionId, agentName }, cfg.project ?? projectFromCwd(cwd) ?? '') : nativeEnv;
   // What the CLI starts inherits this mark, so that it can be found and ended with the mission
   // (`endMissionLeftovers`). A systemd scope already does that; Windows has no environment to read,
   // its CLI runs in a kill-on-close Job Object instead (`jobRun` below, #523).
@@ -2852,10 +2871,7 @@ async function spawnMissionProcess(
   // The actual resolved executable and the environment it will receive, not a
   // cached doctor verdict or an earlier host's sign-in. This check is local only.
   let routeAfterExit: (() => Promise<string | null>) | undefined;
-  // R6: whatever selector picked this backend (fallback, series rule, pool, override), a
-  // free-only mission launches on a route proven free or not at all, and that route is
-  // imposed on its environment whether or not strict Timon is on (free-only-policy.ts).
-  const freeOnly = freeOnlyFor({ agentName, missionId });
+  // The free route is imposed on the environment whether or not strict Timon is on.
   if (strictWrite || freeOnly) {
     try {
       // The route first: for opencode it is what Timon imposes on this environment,
@@ -2876,6 +2892,9 @@ async function spawnMissionProcess(
         route.witness();
         requireStrictFence(launch.fence);
       } else {
+        // Strict off: no fence is asked for, the qualified binary and release still are.
+        const witness = await requireFreeProvider(backend.name, backendBin, procEnv);
+        witness();
         route.witness();
       }
       routeAfterExit = route.afterExit;
@@ -2943,7 +2962,7 @@ async function spawnMissionProcess(
       proc.once('error', reject);
     });
   }
-  return { spec, proc, procEnv, missionToken, fence: launch.fence, uploadScope };
+  return { spec, proc, procEnv, missionToken, fence: launch.fence, uploadScope, freeRoute: freeOnly };
 }
 
 /**
@@ -3189,7 +3208,7 @@ async function spawnTurn(args: {
   const backend = getBackend(cfg.backend);
   requireStrictHost({ readOnlySource: readOnlyMission, remote: !!backend.openRemoteSession, unguarded: runsUnguarded(cfg.permission_mode) });
   // Free-only follows the task, whatever selected this backend (read-only and remote missions included).
-  requireFreeOnlyInference({ agentName, missionId }, backend.openRemoteSession ? null : strictRouteBinding(backend.name)?.family ?? null, 'mission');
+  requireFreeRoute({ agentName, missionId }, { backend: backend.name, model: cfg.model ?? null }, 'mission');
   if (strictWriteRequired(readOnlyMission)) requireStrictProviderDeclaration(backend.name);
   // Whatever brought this backend (the agent's, an override, a quota fallback): one that cannot
   // launch without a shell and file writes does not run the conversion at all.
@@ -3287,6 +3306,7 @@ async function spawnTurn(args: {
     cost: newCostTally(),
     permissionMode: cfg.permission_mode,
     fence: launched?.fence ?? null,
+    freeRoute: launched?.freeRoute === true,
     uploadScope: launched?.uploadScope ?? null,
     writeScope: {
       cwd: cfg.cwd ?? null,
@@ -3865,7 +3885,9 @@ export async function sendToAgent(
       // The re-test may have awaited a usage probe: the process can have
       // exited meanwhile, and a message written to a dead session is lost.
       if (running.get(missionId) !== live) return 'no_live_process';
-      if (!live.turnActive && (permissionModeStale(live) || relaunchRequested(live))) {
+      // A mission that became free-only is not served by a process started on another route.
+      if (live.turnActive && freeRouteStale(live)) return 'turn_in_flight';
+      if (!live.turnActive && (permissionModeStale(live) || relaunchRequested(live) || freeRouteStale(live))) {
         return await relaunchWithPermissionMode(live, cleaned, images, origin, presentation, logMessage);
       }
       logUserInput(live, logMessage ?? cleaned, images, origin, presentation);
@@ -4338,6 +4360,7 @@ async function applyHotModel(
   previousModel: string | null,
   origin?: SwitchOrigin,
 ): Promise<boolean> {
+  if (freeRouteStale(agent)) return false;
   let ok = false;
   try {
     ok = agent.proc ? await agent.backend.setModel!(agent.proc, model) : false;
@@ -4386,6 +4409,8 @@ export async function setMissionModel(
   }
 
   const previousModel = missionModel(cfg, m);
+  // Refused before anything is written or sent to a process.
+  const freeOnly = requireFreeRoute({ agentName: m.agent_name, missionId }, { backend: backendName, model }, 'model change');
   // `setMissionLlmOverrides` writes BOTH columns: re-read the backend and
   // pass it through unchanged, otherwise a simple model change would
   // erase a forked mission's backend_override.
@@ -4409,6 +4434,16 @@ export async function setMissionModel(
       backend: backend.name, ...causeFields(origin),
     });
     return { status: 'next_turn', model, previousModel, reason };
+  }
+
+  if (freeOnly && !live.freeRoute) {
+    live.pendingModel = undefined;
+    const reason = 'free-only: the process restarts on its free route before the next message';
+    logModelSwitch(missionId, {
+      model, previous_model: previousModel, status: 'persisted', reason,
+      backend: backend.name, ...causeFields(origin),
+    });
+    return { status: 'persisted', model, previousModel, reason };
   }
 
   if (!live.backend.setModel) {
@@ -4910,6 +4945,9 @@ export async function switchMissionBackend(
     };
   }
 
+  // Before the summary, the stop of the live process and any write.
+  requireFreeRoute({ agentName: m.agent_name, missionId }, { backend, model }, 'backend change');
+
   const live = running.get(missionId);
   if (live?.turnActive) {
     throw new TurnInFlightError(
@@ -5246,6 +5284,8 @@ export async function steerMission(
   if (backendSwitches.has(missionId) || live.switching) return { outcome: 'unsupported' };
   const cleaned = input.replace(/\n+$/, '');
   const session = live.session;
+
+  if (freeRouteStale(live)) return { outcome: 'unsupported' };
 
   if (session?.speaksProtocol && session.canSteer && !images?.length) {
     if (!(await session.steer(cleaned))) return { outcome: 'no_turn' };
@@ -8543,33 +8583,62 @@ function abandonTurnRetry(missionId: string, reason: string): void {
 }
 
 
+/** The agent's own route; null when the agent cannot be read. */
+function agentRouteOf(name: string): Route | null {
+  try {
+    const cfg = loadConfig(name);
+    return { backend: cfg.backend ?? defaultBackendName(), model: cfg.model ?? null };
+  } catch { return null; }
+}
+
+function requireFreeRoute(scope: InferenceScope, route: Route, what: string): boolean {
+  return requireFreeOnlyRoute(scope, route.backend ? strictRouteBinding(route.backend)?.family ?? null : null, route, what);
+}
+
+/** A live process that may no longer serve its mission: free-only, and not started on a free route. */
+function freeRouteStale(live: RunningAgent): boolean {
+  return !live.freeRoute && freeOnlyFor({ agentName: live.agentName, missionId: live.missionId });
+}
+
+/** What a free-only process receives: the system whitelist and Timon's own identity, nothing that could bill. */
+function freeOnlyEnv(env: NodeJS.ProcessEnv, opts: { missionId: string; agentName: string }, project: string): NodeJS.ProcessEnv {
+  return {
+    ...anonymousFreeProcessEnv(env),
+    ...missionIdentityEnv(opts, project),
+    ...(env.TIMON_API_TOKEN ? { TIMON_API_TOKEN: env.TIMON_API_TOKEN } : {}),
+  };
+}
+
 // The free-only policy reads the agent, the task and the route family through the daemon (free-only-policy.ts).
 setFreeOnlyReaders({
-  agentRoute: (name) => {
-    try { const cfg = loadConfig(name); return { backend: cfg.backend ?? defaultBackendName(), model: cfg.model ?? null }; } catch { return null; }
-  },
+  agentRoute: agentRouteOf,
   familyOf: (backend) => declaredRouteFamily(backend),
   mission: (missionId) => {
     const row = dbApi.getMission(missionId);
     if (!row) return null;
-    let metaTask: unknown = null;
-    try { metaTask = row.source_meta ? (JSON.parse(row.source_meta) as { task_id?: unknown }).task_id : null; } catch { /* not JSON */ }
-    const taskId = dbApi.getTaskByMission(missionId)?.id ?? (typeof metaTask === 'string' ? metaTask : null);
-    return { free_only: row.free_only ?? 0, backend_override: row.backend_override ?? null, task_id: taskId };
+    let meta: Record<string, unknown> = {};
+    try { meta = row.source_meta ? (JSON.parse(row.source_meta) ?? {}) as Record<string, unknown> : {}; } catch { /* not JSON */ }
+    const taskId = dbApi.getTaskByMission(missionId)?.id ?? row.task_id ?? (typeof meta.task_id === 'string' ? meta.task_id : null);
+    const parentMissionIds = [
+      typeof meta.parent_mission_id === 'string' ? meta.parent_mission_id : null,
+      row.source_channel === 'fork' && typeof meta.from === 'string' ? meta.from : null,
+    ].filter((id): id is string => !!id);
+    return { free_only: row.free_only, backend_override: row.backend_override ?? null, model_override: row.model_override ?? null,
+      agent_name: row.agent_name, task_id: taskId, forked_from: row.forked_from,
+      parent_mission_id: row.parent_mission_id, parentMissionIds };
   },
   task: (taskId) => dbApi.getTask(taskId) ?? null,
 });
 // The database records each free request in the statement that makes it (db.ts triggers).
 setRoutePolicy({
   backendFree: (backend, model, agentName) => {
-    let agentModel: string | null = null;
-    if (model === null && agentName) { try { agentModel = loadConfig(agentName).model ?? null; } catch { /* no agent: no model */ } }
-    return backendAsksFree(backend, model ?? agentModel);
+    const agent = agentName ? agentRouteOf(agentName) : null;
+    const asked = backend ?? agent?.backend;
+    return !!asked && backendAsksFree(asked, model ?? agent?.model ?? null);
   },
   // An agent that does not exist asked for nothing; the launch reads it again (and fails closed).
   agentFree: (name) => {
-    let backend: string | undefined, model: string | null;
-    try { const cfg = loadConfig(name); model = cfg.model ?? null; backend = cfg.backend ?? defaultBackendName(); } catch { return false; }
-    return !!backend && backendAsksFree(backend, model);
+    const agent = agentRouteOf(name);
+    return !!agent?.backend && backendAsksFree(agent.backend, agent.model);
   },
 });

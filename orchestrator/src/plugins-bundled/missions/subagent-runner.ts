@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { requireFreeOnlyInference } from '../../free-only-policy.js';
+import { requireFreeOnlyRoute } from '../../free-only-policy.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -77,7 +77,7 @@ export async function runMinimalPrompt(input: PromptInput, signal: AbortSignal):
   signal.throwIfAborted();
   if (!backendRunsMinimalPrompt(input.backend)) throw failed();
   // A sub-agent runs no session backend, so no route proven free: under free-only nothing is sent.
-  requireFreeOnlyInference({ missionId: input.missionId ?? null }, null, 'sub-agent prompt');
+  requireFreeOnlyRoute({ missionId: input.missionId ?? null }, null, { backend: input.backend, model: input.model }, 'sub-agent prompt');
   const backend = getBackend(input.backend);
   if (backend.openSession || backend.openRemoteSession) throw failed();
   const id = `subagent-${randomUUID()}`;

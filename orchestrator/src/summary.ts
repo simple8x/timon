@@ -19,8 +19,8 @@
  * a rate-limit fallback can fire instantly with a fresh summary.
  */
 
-import { requireFreeOnlyInference, type InferenceScope } from './free-only-policy.js';
-import { strictRouteBinding } from './strict-host-preflight.js';
+import { anonymousFreeProcessEnv, freeOnlyFor, requireFreeOnlyRoute, type InferenceScope } from './free-only-policy.js';
+import { requireFreeProvider, strictRouteBinding } from './strict-host-preflight.js';
 import { applyOpencodeOneShotRoute } from './strict-route.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -449,12 +449,17 @@ export async function oneShotPrompt(
   /** The mission or task the prompt is about: its free-only policy applies (free-only-policy.ts). */
   scope: Omit<InferenceScope, 'agentName'> = {},
 ): Promise<string> {
+  // A retry/fallback belongs to this same request: never forget that
+  // the original requested route was free even if its replacement is paid.
+  const requestScope = { ...scope, inheritedFreeOnly: freeOnlyFor({
+    ...scope, agentName, route: { backend: agentCfg.backend ?? null, model: agentCfg.model ?? null },
+  }) };
   const target = oneShotTarget(agentCfg.backend, agentCfg.model);
   if (target.movedFrom) {
     console.warn(`[summary] ${agentName}: ${target.movedFrom} is remote, one-shot prompt runs on ${target.backend.name}`);
   }
   try {
-    return await runOneShot(agentName, agentCfg, target.backend, target.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs, scope);
+    return await runOneShot(agentName, agentCfg, target.backend, target.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs, requestScope);
   } catch (err) {
     // A model slug the CLI does not know (a copilot-style `claude-haiku-4.5`
     // handed to claude, a setting typed by hand) failed every memory capture
@@ -463,7 +468,7 @@ export async function oneShotPrompt(
     const fallback = unknownModelFallback(target.backend.name, target.model, (err as Error).message);
     if (!fallback.retry) throw err;
     console.warn(`[summary] ${agentName}: ${target.backend.name} does not know model ${target.model}; retrying with ${fallback.model ?? 'its default model'}`);
-    return await runOneShot(agentName, agentCfg, target.backend, fallback.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs, scope);
+    return await runOneShot(agentName, agentCfg, target.backend, fallback.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs, requestScope);
   }
 }
 
@@ -506,7 +511,8 @@ async function runOneShot(
 ): Promise<string> {
   // Before anything is built or started: a free-only prompt only goes to a route proven free
   // before the request (free-only-policy.ts); every other one-shot is unchanged.
-  const freeOnly = requireFreeOnlyInference({ agentName, ...scope }, strictRouteBinding(backend.name)?.family ?? null, 'one-shot prompt');
+  // The route asked for counts too: a free model asked of a paid agent, with no mission, is bound free.
+  const freeOnly = requireFreeOnlyRoute({ agentName, ...scope }, strictRouteBinding(backend.name)?.family ?? null, { backend: backend.name, model: model ?? null }, 'one-shot prompt');
   const minimalCfg: AgentConfig = {
     backend: backend.name as AgentConfig['backend'],
     model,
@@ -555,13 +561,19 @@ async function runOneShot(
   };
   let spec: SpawnResult;
   let env: NodeJS.ProcessEnv;
+  let witness: (() => void) | null = null;
   try {
     spec = await buildSealedSpawn(backend, spawnOpts, seal);
     env = { ...systemEnv(), ...(spec.env ?? {}) };
     if (freeOnly) {
+      env = anonymousFreeProcessEnv(env);
       const cleanup = applyOpencodeOneShotRoute(env, model, spec.args, minimalCfg.cwd);
       const previous = release;
       release = () => { previous(); cleanup(); };
+      // The file checked is the file started.
+      spec.cmd = getHost().bin(spec.cmd);
+      witness = await requireFreeProvider(backend.name, spec.cmd, env);
+      witness();
     }
   } catch (err) {
     release();

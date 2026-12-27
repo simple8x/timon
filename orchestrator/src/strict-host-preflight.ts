@@ -277,6 +277,18 @@ export async function requireStrictProvider(backend: string, program: string, en
   };
 }
 
+/** Free-only with strict off: no filesystem fence is required, but the binary must still be the
+ * qualified one, on a qualified release, with no credential on its route (strict-route.ts). */
+export async function requireFreeProvider(backend: string, program: string, env: NodeJS.ProcessEnv, probe: ProviderDeps = deps): Promise<() => void> {
+  const result = await inspectStrictProvider({ backend, program, env, scope: 'launch' }, probe);
+  if (result.evidence.state !== 'verified' || !result.stamp) {
+    throw new MissionPreflightRefusedError(`free-only: ${result.evidence.reason ?? 'the provider binary is not qualified'}`);
+  }
+  return () => {
+    if (!sameStamp(result.stamp, probe.stamp(program))) throw new MissionPreflightRefusedError('free-only: provider binary changed after preflight');
+  };
+}
+
 /** Startup/registry/doctor diagnostics only, never consulted for a launch. */
 export function refreshStrictPreflight(env: () => NodeJS.ProcessEnv, scope: 'startup' | 'doctor' = 'startup'): Promise<void> {
   if (!strictTimonEnabled()) return Promise.resolve();
