@@ -16,21 +16,19 @@
  *  R4 A route whose provider may keep prompts only runs on projects the
  *     operator listed for it (`TIMON_STRICT_RETAINING_ROUTE_ROOTS`); none by default.
  *  R5 The bound route is checked again synchronously right before spawn.
- *  R6 Free-only is durable: a mission whose agent runs on a free route, or that
- *     once launched on one, or every mission when the operator says so
- *     (`TIMON_STRICT_FREE_ONLY=1`), launches only on a free route, whatever
- *     selector (quota fallback, series rule, pool, override) picked the backend.
- *     No free route left = BLOCKED, never a paid or unclaimed route.
+ *  R6 Free-only (free-only-policy.ts) is decided from the task before routing and
+ *     enforced here and at every other inference entry: a free-only launch takes
+ *     only a route proven free before any request (opencode anonymous). No such
+ *     route = BLOCKED, never a paid, unclaimed or launch-only-proven route.
  *
  * Nothing here contacts a model. The only network read is the Responses
  * endpoint's metadata (price list, key status), at launch, never in tests
  * (the fetcher is injected) and never in diagnostics. */
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { MissionPreflightRefusedError } from './resources.js';
-import { TIMON_HOME } from './paths.js';
 
 export type StrictRouteFamily = 'codex-openai' | 'claude-anthropic' | 'opencode-anonymous-free' | 'codex-responses';
 
@@ -99,26 +97,10 @@ export const STRICT_ROUTE_POLICY_REVISION = createHash('sha256')
 export const FREE_FAMILIES: ReadonlySet<StrictRouteFamily> = new Set(['opencode-anonymous-free', 'codex-responses']);
 export function isFreeFamily(family: StrictRouteFamily | null | undefined): boolean { return !!family && FREE_FAMILIES.has(family); }
 
-const MISSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
-/** Daemon-only folder (the fence keeps TIMON_HOME from missions): one empty file per free-only mission. */
-function freeOnlyMarker(missionId: string): string | null {
-  return MISSION_ID.test(missionId) ? join(TIMON_HOME, 'strict', 'free-only', missionId) : null;
-}
-/** R6: whether this launch must be on a free route. An unreadable answer is free-only. */
-export function strictFreeOnly(missionId: string, agentFamily: StrictRouteFamily | null, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (env.TIMON_STRICT_FREE_ONLY === '1' || isFreeFamily(agentFamily)) return true;
-  const marker = freeOnlyMarker(missionId);
-  if (!marker) return true;
-  try { return existsSync(marker); } catch { return true; }
-}
-/** Written before the first free spawn of a mission; never removed by Timon. */
-export function markStrictFreeOnly(missionId: string): void {
-  const marker = freeOnlyMarker(missionId);
-  if (!marker) refuse('mission id cannot carry the free-only mark');
-  mkdirSync(join(TIMON_HOME, 'strict', 'free-only'), { recursive: true, mode: 0o700 });
-  writeFileSync(marker, '', { mode: 0o600 });
-  if (!existsSync(marker)) refuse('the free-only mark of the mission could not be written');
-}
+/** Families whose zero cost is proven BEFORE any request: no billable credential can reach
+ * the process. A Responses route proves its price list at launch, not each request. */
+export const PROVEN_FREE_FAMILIES: ReadonlySet<StrictRouteFamily> = new Set(['opencode-anonymous-free']);
+export function isProvenFreeFamily(family: StrictRouteFamily | null | undefined): boolean { return !!family && PROVEN_FREE_FAMILIES.has(family); }
 
 export type RouteEvidence = {
   family: StrictRouteFamily; provider: string; endpoint: string; model: string | null;
@@ -248,6 +230,26 @@ export function opencodeEnvProblems(env: NodeJS.ProcessEnv, model: string, home:
 
 export function opencodeArgsProblems(args: readonly string[]): string[] {
   return args.length === 1 && args[0] === 'acp' ? [] : ['opencode is not launched as `opencode acp` alone'];
+}
+
+/** A daemon one-shot (summary, dreaming, title…) under free-only on opencode: the same
+ * anonymous route, in a throwaway home, every tool denied. Returns the cleanup. */
+export function applyOpencodeOneShotRoute(env: NodeJS.ProcessEnv, model: string | null | undefined, args: readonly string[], cwd: string | null | undefined,
+  deps: Pick<RouteDeps, 'home' | 'platform' | 'retainingRoots'> = defaultDeps): () => void {
+  const bound = opencodeStrictModel(model);
+  fail(opencodeHostProblems(deps.home(), deps.platform));
+  requireRetainingRouteAllowed(cwd, deps.retainingRoots());
+  fail(opencodeArgsProblems(args));
+  const scratch = mkdtempSync(join(tmpdir(), 'timon-oneshot-opencode-'));
+  const cleanup = () => rmSync(scratch, { recursive: true, force: true });
+  try {
+    const home = prepareOpencodeHome(scratch);
+    applyOpencodeRoute(env, bound, home);
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...JSON.parse(env.OPENCODE_CONFIG_CONTENT!), permission: { '*': 'deny', invalid: 'allow' } });
+    const problems = [...opencodeHomeProblems(home), ...opencodeEnvProblems(env, bound, home).filter((p) => !p.startsWith('OPENCODE_CONFIG_CONTENT'))];
+    fail(problems);
+    return cleanup;
+  } catch (error) { cleanup(); throw error; }
 }
 
 // ------------------------------------------------------------------- codex
@@ -534,8 +536,8 @@ function fail(problems: string[]): void { if (problems.length) refuse(problems[0
  * Returns the evidence and R5's synchronous re-check. */
 export type RouteGrant = { evidence: RouteEvidence; witness: () => void; afterExit?: () => Promise<string | null> };
 export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = defaultDeps): Promise<RouteGrant> {
-  if (input.freeOnly !== false && !isFreeFamily(input.family)) {
-    refuse('this mission is free-only: a route that claims no free cost is never taken, a free route must be available (none = blocked)');
+  if (input.freeOnly !== false && !isProvenFreeFamily(input.family)) {
+    refuse('this mission is free-only: only a route whose zero cost is proven before each request is taken (none available = blocked)');
   }
   switch (input.family) {
     case 'opencode-anonymous-free': {

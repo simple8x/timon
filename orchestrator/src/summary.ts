@@ -19,6 +19,9 @@
  * a rate-limit fallback can fire instantly with a fresh summary.
  */
 
+import { requireFreeOnlyInference, type InferenceScope } from './free-only-policy.js';
+import { strictRouteBinding } from './strict-host-preflight.js';
+import { applyOpencodeOneShotRoute } from './strict-route.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -443,13 +446,15 @@ export async function oneShotPrompt(
   systemPrompt: string = SUMMARY_SYSTEM_PROMPT,
   extraAllowedTools?: string[],
   timeoutMs?: number,
+  /** The mission or task the prompt is about: its free-only policy applies (free-only-policy.ts). */
+  scope: Omit<InferenceScope, 'agentName'> = {},
 ): Promise<string> {
   const target = oneShotTarget(agentCfg.backend, agentCfg.model);
   if (target.movedFrom) {
     console.warn(`[summary] ${agentName}: ${target.movedFrom} is remote, one-shot prompt runs on ${target.backend.name}`);
   }
   try {
-    return await runOneShot(agentName, agentCfg, target.backend, target.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs);
+    return await runOneShot(agentName, agentCfg, target.backend, target.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs, scope);
   } catch (err) {
     // A model slug the CLI does not know (a copilot-style `claude-haiku-4.5`
     // handed to claude, a setting typed by hand) failed every memory capture
@@ -458,7 +463,7 @@ export async function oneShotPrompt(
     const fallback = unknownModelFallback(target.backend.name, target.model, (err as Error).message);
     if (!fallback.retry) throw err;
     console.warn(`[summary] ${agentName}: ${target.backend.name} does not know model ${target.model}; retrying with ${fallback.model ?? 'its default model'}`);
-    return await runOneShot(agentName, agentCfg, target.backend, fallback.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs);
+    return await runOneShot(agentName, agentCfg, target.backend, fallback.model, userMessage, systemPrompt, extraAllowedTools, timeoutMs, scope);
   }
 }
 
@@ -497,7 +502,11 @@ async function runOneShot(
   systemPrompt: string,
   extraAllowedTools: string[] | undefined,
   timeoutMs: number | undefined,
+  scope: Omit<InferenceScope, 'agentName'> = {},
 ): Promise<string> {
+  // Before anything is built or started: a free-only prompt only goes to a route proven free
+  // before the request (free-only-policy.ts); every other one-shot is unchanged.
+  const freeOnly = requireFreeOnlyInference({ agentName, ...scope }, strictRouteBinding(backend.name)?.family ?? null, 'one-shot prompt');
   const minimalCfg: AgentConfig = {
     backend: backend.name as AgentConfig['backend'],
     model,
@@ -540,13 +549,20 @@ async function runOneShot(
   // issue one for; a reference to it that reached the process would read empty.
   const seal = backendTrust(backend.name) === 'core' ? null : openLaunchSeal(missionId, backend.name, spawnOpts, () => '');
   // The launch is throwaway: its references and its folder go with it, whatever ends it.
-  const release = (): void => {
+  let release = (): void => {
     if (seal) closeLaunchSeal(seal);
     disposeProviderScratch(missionId);
   };
   let spec: SpawnResult;
+  let env: NodeJS.ProcessEnv;
   try {
     spec = await buildSealedSpawn(backend, spawnOpts, seal);
+    env = { ...systemEnv(), ...(spec.env ?? {}) };
+    if (freeOnly) {
+      const cleanup = applyOpencodeOneShotRoute(env, model, spec.args, minimalCfg.cwd);
+      const previous = release;
+      release = () => { previous(); cleanup(); };
+    }
   } catch (err) {
     release();
     throw err;
@@ -556,7 +572,7 @@ async function runOneShot(
   if (backend.openSession) {
     return runSessionOneShot({
       backend, spawnOpts, spec, release, timeoutMs,
-      env: { ...systemEnv(), ...(spec.env ?? {}) },
+      env,
       openTimeoutMs: settingNum('TIMON_SESSION_ONE_SHOT_OPEN_MS'),
     });
   }
@@ -575,7 +591,7 @@ async function runOneShot(
         // secret loaded at boot. No vault injection here — this launch
         // is not a registered mission. Only what the official provider
         // received from `ctx.provider.env` (the agent's share of the vault) arrives through `spec.env`.
-        env: { ...systemEnv(), ...(spec.env ?? {}) },
+        env,
         stdio: ['pipe', 'pipe', 'pipe'],
       }) as ChildProcessWithoutNullStreams;
     } catch (err) {
@@ -714,6 +730,7 @@ export async function summarizeMission(
       systemPrompt,
       undefined,
       timeoutMs,
+      { missionId: mission.id },
     ),
     {
       // Unbounded, this one-shot can hang forever: it is not a tracked mission,

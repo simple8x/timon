@@ -206,6 +206,20 @@ type MissionProjectResolver = (
 const taskColumnOnly: MissionProjectResolver = (taskProject) => taskProject?.trim() || null;
 let missionProjectResolver: MissionProjectResolver = taskColumnOnly;
 
+/** Told what a task asked for (its own LLM override and its agent) at creation and BEFORE
+ *  every change of that override: the strict free-only policy (`free-only-policy.ts`) marks a
+ *  task that asked for a free route, so no later rewrite (a fallback included) erases it. */
+type RouteObserver = (kind: 'task' | 'mission', id: string, backends: ReadonlyArray<string | null>, agentName: string | null) => void;
+let routeObserver: RouteObserver | null = null;
+/** Told of every LLM a task or mission was ever asked to run on, before the row changes. */
+export function setRouteObserver(fn: RouteObserver | null): void { routeObserver = fn; }
+function noteTaskRoute(taskId: string, backends: ReadonlyArray<string | null>, agentName: string | null): void {
+  try { routeObserver?.('task', taskId, backends, agentName); } catch { /* the launch gate re-derives and fails closed */ }
+}
+function noteMissionRoute(missionId: string, backends: ReadonlyArray<string | null>, agentName: string | null): void {
+  try { routeObserver?.('mission', missionId, backends, agentName); } catch { /* the launch gate re-derives and fails closed */ }
+}
+
 export function setMissionProjectResolver(fn: MissionProjectResolver | null): void {
   missionProjectResolver = fn ?? taskColumnOnly;
 }
@@ -7111,6 +7125,7 @@ export const dbApi = {
     if (opts.landing) setTaskLandingStmt.run(opts.landing, now, id);
     if (opts.parentTaskId) setTaskParentStmt.run(opts.parentTaskId, id);
     if (opts.chainStepId) setTaskChainStepStmt.run(opts.chainStepId, id);
+    noteTaskRoute(id, [opts.backendOverride ?? null], agentName);
     if (opts.announce !== false) bus.publish({ kind: 'task_created', taskId: id });
   },
   getTask(id: string, viewer?: DbViewer | null): TaskRow | undefined {
@@ -8274,6 +8289,8 @@ export const dbApi = {
    *  of the backend being left, and another CLI fails at launch on it. Only a
    *  PENDING task moves — one already picked up again keeps its mission. */
   setTaskLlm(id: string, backend: string, model: string | null): boolean {
+    const before = getTaskStmt.get(id) as TaskRow | undefined;
+    if (before) noteTaskRoute(id, [before.backend_override, backend], before.agent_name);
     return setTaskLlmStmt.run(backend, model, Date.now(), id).changes > 0;
   },
   /** Attach (or, with `null`, detach) the TO DO idea this task implements.
@@ -8654,6 +8671,12 @@ export const dbApi = {
     strict?: boolean,
   ): number {
     const flag = strict === undefined ? null : strict ? 1 : 0;
+    // Same rows as the update below, told before it rewrites them.
+    const affected = (db.prepare(
+      `SELECT id, agent_name, backend_override FROM tasks WHERE series_id = ? AND type = ? AND status IN ('PENDING', 'BLOCKED')
+        AND (? IS NULL OR strict_agent = ?)${planGroup === undefined ? '' : ' AND plan_group IS ?'}`,
+    ).all(...(planGroup === undefined ? [seriesId, type, flag, flag] : [seriesId, type, flag, flag, planGroup]))) as Array<{ id: string; agent_name: string; backend_override: string | null }>;
+    for (const row of affected) noteTaskRoute(row.id, [row.backend_override, backend], row.agent_name);
     if (planGroup === undefined) return setSeriesLlmStmt.run(backend, model, Date.now(), seriesId, type, flag, flag).changes;
     return setSeriesGroupLlmStmt.run(backend, model, Date.now(), seriesId, type, planGroup, flag, flag).changes;
   },
@@ -8788,6 +8811,8 @@ export const dbApi = {
       workflow?.runId ?? null,
       workflow?.nodeId ?? null,
     );
+    // The agent's LLM at creation is what the mission was asked to run on, whatever the agent becomes.
+    noteMissionRoute(id, [], agent);
     dbApi.indexMissionPrompt(id, mission, Date.now());
   },
   setMissionBrowserProfile(id: string, profileId: string | null): void {
@@ -9846,11 +9871,14 @@ export const dbApi = {
     backend: string | null,
     model: string | null,
   ): void {
+    const before = dbApi.getMission(id);
+    if (before) noteMissionRoute(id, [before.backend_override ?? null, backend], before.agent_name);
     setLlmOverridesStmt.run(backend, model, id);
   },
   /** A backend switch whose turn never started gives the row back as it found
    *  it, so the conversation resumes where it was and another try stays possible. */
   restoreMissionHandover(row: MissionRow): void {
+    noteMissionRoute(row.id, [row.backend_override ?? null], row.agent_name);
     restoreMissionHandoverStmt.run(
       row.backend_override, row.model_override, row.session_id, row.status, row.ended_at,
       row.exit_code, row.interrupted_reason, row.return_notified, row.id,

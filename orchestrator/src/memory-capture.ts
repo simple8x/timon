@@ -129,7 +129,7 @@ async function captureMission(missionId: string): Promise<void> {
 
   let out: string;
   try {
-    out = await oneShotPrompt(agent, captureCfg, `# Mission transcript\n\n${capped}`, CAPTURE_SYSTEM_PROMPT);
+    out = await oneShotPrompt(agent, captureCfg, `# Mission transcript\n\n${capped}`, CAPTURE_SYSTEM_PROMPT, undefined, undefined, { missionId });
   } catch (err) {
     console.warn(`[memory-capture] extraction failed ${missionId.slice(0, 8)}: ${(err as Error).message}`);
     return;

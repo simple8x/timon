@@ -1,4 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { requireFreeOnlyInference } from '../../free-only-policy.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,6 +23,8 @@ export type PromptInput = {
   images?: ImageAttachment[];
   outputSchema?: Record<string, unknown>;
   maxOutputTokensPerRequest?: number;
+  /** The mission that asked: its free-only policy applies (free-only-policy.ts). */
+  missionId?: string;
 };
 
 export type PromptResult = {
@@ -73,6 +76,8 @@ function reportsOutputTokenLimit(type: string, payload: Record<string, unknown>)
 export async function runMinimalPrompt(input: PromptInput, signal: AbortSignal): Promise<PromptResult> {
   signal.throwIfAborted();
   if (!backendRunsMinimalPrompt(input.backend)) throw failed();
+  // A sub-agent runs no session backend, so no route proven free: under free-only nothing is sent.
+  requireFreeOnlyInference({ missionId: input.missionId ?? null }, null, 'sub-agent prompt');
   const backend = getBackend(input.backend);
   if (backend.openSession || backend.openRemoteSession) throw failed();
   const id = `subagent-${randomUUID()}`;

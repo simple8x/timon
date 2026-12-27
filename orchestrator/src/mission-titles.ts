@@ -79,7 +79,7 @@ Reply with the title alone, 4 to 6 words, in the language of the messages.`;
 }
 
 /** What the one-shot needs to know of the mission to run on its own LLM. */
-export type TitleOneShot = (agentName: string, cfg: AgentConfig, userMessage: string, systemPrompt: string, timeoutMs: number) => Promise<string>;
+export type TitleOneShot = (agentName: string, cfg: AgentConfig, userMessage: string, systemPrompt: string, timeoutMs: number, missionId?: string) => Promise<string>;
 
 export type MissionTitleDeps = {
   /** The one-shot runner; injected by the tests, `oneShotPrompt` otherwise. */
@@ -165,9 +165,10 @@ export function missionHumanMessages(mission: MissionRow): string[] {
   return texts.slice(0, TITLE_WINDOW_MESSAGES + 1);
 }
 
-async function defaultOneShot(agentName: string, cfg: AgentConfig, userMessage: string, systemPrompt: string, timeoutMs: number): Promise<string> {
+async function defaultOneShot(agentName: string, cfg: AgentConfig, userMessage: string, systemPrompt: string, timeoutMs: number, missionId?: string): Promise<string> {
   const { oneShotPrompt } = await import('./summary.js');
-  return oneShotPrompt(agentName, cfg, userMessage, systemPrompt, undefined, timeoutMs);
+  // The mission's own free-only policy applies to its title too.
+  return oneShotPrompt(agentName, cfg, userMessage, systemPrompt, undefined, timeoutMs, missionId ? { missionId } : {});
 }
 
 /** Whether the mission is still in its title window: no more than `TITLE_WINDOW_MESSAGES` messages from the human. */
@@ -222,7 +223,7 @@ export async function generateMissionTitle(
   cfg = { ...cfg, backend: llm.backend as AgentConfig['backend'], model: llm.model ?? undefined, reasoningEffort: undefined };
   const timeoutMs = settingNum('TIMON_MISSION_TITLE_TIMEOUT_MS');
   try {
-    const raw = await (deps.oneShot ?? defaultOneShot)(mission.agent_name, cfg, titleOneShotMessage(excerpt), TITLE_SYSTEM_PROMPT, timeoutMs);
+    const raw = await (deps.oneShot ?? defaultOneShot)(mission.agent_name, cfg, titleOneShotMessage(excerpt), TITLE_SYSTEM_PROMPT, timeoutMs, mission.id);
     const title = sanitizeTitle(raw);
     if (!title) return 'kept';
     return dbApi.setMissionTitleIfUnclaimed(missionId, title, 'generated') ? 'written' : 'kept';

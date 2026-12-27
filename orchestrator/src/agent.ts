@@ -27,7 +27,7 @@ import {
 } from './paths.js';
 import { appendDatedLog } from './log-file.js';
 import { createNotification, notificationsEnabled } from './notifications.js';
-import { db, dbApi, type MissionRow, type RenamedAgentTrigger, type Source, type MemoryRuleRow, type WorkflowRunRow } from './db.js';
+import { db, dbApi, setRouteObserver, type MissionRow, type RenamedAgentTrigger, type Source, type MemoryRuleRow, type WorkflowRunRow } from './db.js';
 import { assistantCostDelta, newCostTally, resultCostDelta, type CostTally } from './mission-cost.js';
 import { originFromSpawnSource, type UserEventOrigin } from './user-origin.js';
 import type { PromptPresentation } from './prompt-presentation.js';
@@ -161,8 +161,9 @@ import { missionProcessDir, trackMissionProcess } from './host/mission-processes
 import { endMarkedProcesses, leftoverOpsFor, markPrefix, MISSION_MARK, missionMarkPrefix, newMissionMark } from './host/mission-leftovers.js';
 import { closeLaunchSeal, openLaunchSeal } from './backends/launch-seal.js';
 import { assertSpawnPinned, buildSealedSpawn } from './backends/sealed-spawn.js';
-import { requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
-import { isFreeFamily, markStrictFreeOnly, requireStrictRoute, strictFreeOnly, strictRouteArgs } from './strict-route.js';
+import { declaredRouteFamily, requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
+import { isProvenFreeFamily, requireStrictRoute, strictRouteArgs } from './strict-route.js';
+import { freeOnlyFor, markFreeOnly, noteRoute, requireFreeOnlyInference, setFreeOnlyReaders } from './free-only-policy.js';
 import { parkProviderScratch } from './backends/provider-scratch.js';
 import { packageCacheEnv } from './backends/package-cache-env.js';
 import { launchBackendName, launchForMission, replaceMissionLaunch, resolveLaunchBackend } from './backends/account-launch.js';
@@ -2858,14 +2859,16 @@ async function spawnMissionProcess(
       const bound = strictRouteBinding(backend.name);
       // R6: whatever selector picked this backend (fallback, series rule, pool, override), a
       // free-only mission launches on a free route or not at all.
-      let agentBackend: string | null = null;
-      try { agentBackend = getBackend(loadConfig(agentName).backend ?? null).name; } catch { agentBackend = null; }
-      const freeOnly = strictFreeOnly(missionId, agentBackend ? strictRouteBinding(agentBackend)?.family ?? null : null);
+      const freeOnly = freeOnlyFor({ agentName, missionId });
       const route = await requireStrictRoute({
         family: bound?.family ?? null, provider: bound?.provider ?? null, model: spawnOpts.cfg.model,
         env: procEnv, args: spec.args, cwd: cwd ?? null, missionDir: tmpDir, freeOnly,
       });
-      if (isFreeFamily(route.evidence.family)) markStrictFreeOnly(missionId);
+      if (isProvenFreeFamily(route.evidence.family)) {
+        markFreeOnly('mission', missionId);
+        const task = dbApi.getTaskByMission(missionId);
+        if (task) markFreeOnly('task', task.id);
+      }
       const witness = await requireStrictProvider(backend.name, backendBin, procEnv);
       witness();
       route.witness();
@@ -3180,6 +3183,8 @@ async function spawnTurn(args: {
   // serve the mission.
   const backend = getBackend(cfg.backend);
   requireStrictHost({ readOnlySource: readOnlyMission, remote: !!backend.openRemoteSession, unguarded: runsUnguarded(cfg.permission_mode) });
+  // Free-only follows the task, whatever selected this backend (read-only and remote missions included).
+  requireFreeOnlyInference({ agentName, missionId }, backend.openRemoteSession ? null : strictRouteBinding(backend.name)?.family ?? null, 'mission');
   if (strictWriteRequired(readOnlyMission)) requireStrictProviderDeclaration(backend.name);
   // Whatever brought this backend (the agent's, an override, a quota fallback): one that cannot
   // launch without a shell and file writes does not run the conversion at all.
@@ -8531,3 +8536,15 @@ function abandonTurnRetry(missionId: string, reason: string): void {
   bus.publish({ kind: 'event', missionId, type: 'turn_retry_abandoned', timestamp: row.timestamp, payload });
   bus.publish({ kind: 'turn_complete', missionId, outcome: 'failed' });
 }
+
+
+// The free-only policy reads the agent, the task and the route family through the daemon (free-only-policy.ts).
+setFreeOnlyReaders({
+  // The configured name, not the live registry's: a backend that is momentarily off is still what was asked.
+  agentBackend: (name) => { try { return loadConfig(name).backend ?? defaultBackendName(); } catch { return null; } },
+  familyOf: (backend) => declaredRouteFamily(backend),
+  taskOfMission: (missionId) => dbApi.getTaskByMission(missionId) ?? null,
+  task: (taskId) => dbApi.getTask(taskId) ?? null,
+  missionBackend: (missionId) => dbApi.getMission(missionId)?.backend_override ?? null,
+});
+setRouteObserver((kind, id, backends, agentName) => noteRoute(kind, id, backends, agentName));

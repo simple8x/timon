@@ -8,7 +8,7 @@ import { MissionPreflightRefusedError } from './resources.js';
 import {
   applyOpencodeRoute, auditedEndpoint, codexArgsProblems, codexConfigProblems, codexEnvProblems, inspectResponsesRoute,
   opencodeEnvProblems, opencodeHostProblems, opencodeStrictModel, prepareOpencodeHome, requireRetainingRouteAllowed,
-  billedExtrasProblems, isFreeFamily, markStrictFreeOnly, opencodeHomeProblems, strictFreeOnly, strictRouteArgs,
+  billedExtrasProblems, isFreeFamily, isProvenFreeFamily, opencodeHomeProblems, strictRouteArgs,
   readCapped, requireStrictRoute, resetRouteSpendForTest, responsesModel, RESPONSES_ENDPOINTS, STRICT_ROUTE_POLICY_REVISION, type RouteDeps, type RouteFetch,
 } from './strict-route.js';
 
@@ -192,9 +192,9 @@ test('only an audited Responses endpoint, over https, with one explicit model qu
   env.BACKEND_OPENROUTER_API_KEY = KEY;
   try {
     for (const model of [undefined, '', 'openrouter/auto', 'openrouter/free', `${FREE},paid/model`]) {
-      await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model, env, args: ['--model', String(model)], cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir)));
+      await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model, env, args: ['--model', String(model)], cwd: dir, missionDir: dir, freeOnly: false }, deps(dir, dir)));
     }
-    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: { ...OR, baseUrl: 'https://api.openai.com/v1' }, model: FREE, env, args: ['--model', FREE], cwd: dir, missionDir: dir }, deps(dir, dir)), /audited/);
+    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: { ...OR, baseUrl: 'https://api.openai.com/v1' }, model: FREE, env, args: ['--model', FREE], cwd: dir, missionDir: dir, freeOnly: false }, deps(dir, dir)), /audited/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -262,15 +262,15 @@ test('codex free launch binds model, file, environment and evidence, and the re-
   const args = ['exec', '-c', 'web_search=disabled', '--json', '--model', FREE, '-'];
   try {
     const fetch = fakeFetch({ body: { data: [freeRow] } }, { body: freeKey });
-    const route = await requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir, fetch));
+    const route = await requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: false }, deps(dir, dir, fetch));
     assert.equal(route.evidence.provider, 'openrouter');
     assert.equal(route.evidence.model, FREE);
     assert.doesNotThrow(route.witness);
     writeFileSync(join(dir, 'config.toml'), providerToml({ ...OR, baseUrl: 'https://api.openai.com/v1' }));
     refused(route.witness);
     writeFileSync(join(dir, 'config.toml'), providerToml());
-    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args: ['exec', '-c', 'web_search=disabled', '--model', 'vendor/model-a', '-'], cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir, fetch)), /bound model/);
-    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, '', fetch)), /operator/);
+    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args: ['exec', '-c', 'web_search=disabled', '--model', 'vendor/model-a', '-'], cwd: dir, missionDir: dir, freeOnly: false }, deps(dir, dir, fetch)), /bound model/);
+    await refusedAsync(() => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: false }, deps(dir, '', fetch)), /operator/);
     // The default OpenAI route keeps launching, and refuses a provider table it did not bind.
     const builtin = codexHome(`\n${sandbox}`);
     try {
@@ -299,7 +299,7 @@ test('the key spend is held for the whole mission: any own or BYOK spend after a
   const args = ['exec', '-c', 'web_search=disabled', '--model', FREE, '-'];
   let key: unknown = spent(1.5, 0);
   const fetch = fakeFetch({ body: { data: [freeRow] } }, () => ({ body: key }));
-  const launch = () => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: true }, deps(dir, dir, fetch));
+  const launch = () => requireStrictRoute({ family: 'codex-responses', provider: OR, model: FREE, env, args, cwd: dir, missionDir: dir, freeOnly: false }, deps(dir, dir, fetch));
   try {
     const first = await launch();
     assert.equal(await first.afterExit!(), null, 'no spend during the turn');
@@ -339,19 +339,11 @@ test('metadata is cut while it streams: the cap is enforced before a full downlo
   await refusedAsync(() => inspectResponsesRoute(RESPONSES_ENDPOINTS[0]!, FREE, KEY, declared), /too large/);
 });
 
-test('free-only is durable: the agent route, a mark written at the first free launch, or the operator switch; unreadable ids stay free-only', async () => {
-  const id = `mission-${Date.now()}`;
-  assert.equal(strictFreeOnly(id, 'codex-openai', {}), false);
-  assert.equal(strictFreeOnly(id, 'opencode-anonymous-free', {}), true, 'agent configured on a free route');
-  assert.equal(strictFreeOnly(id, 'codex-responses', {}), true);
-  assert.equal(strictFreeOnly(id, null, { TIMON_STRICT_FREE_ONLY: '1' }), true, 'operator switch');
-  assert.equal(strictFreeOnly('../escape', 'codex-openai', {}), true, 'an id that cannot carry a mark is free-only');
-  markStrictFreeOnly(id);
-  assert.equal(strictFreeOnly(id, 'codex-openai', {}), true, 'once launched free, a fallback to a paid route is refused');
-  refused(() => markStrictFreeOnly('a/b'));
-  assert.ok(isFreeFamily('opencode-anonymous-free') && isFreeFamily('codex-responses') && !isFreeFamily('codex-openai') && !isFreeFamily('claude-anthropic') && !isFreeFamily(null));
-  for (const family of ['codex-openai', 'claude-anthropic', null] as const) {
-    await refusedAsync(() => requireStrictRoute({ family, provider: null, model: 'gpt-5.6-sol', env: {}, args: [], cwd: '/', missionDir: '/', freeOnly: true }), /free-only/);
+test('a free-only launch takes only a route proven free before each request', async () => {
+  assert.ok(isFreeFamily('codex-responses') && isFreeFamily('opencode-anonymous-free') && !isFreeFamily('codex-openai') && !isFreeFamily(null));
+  assert.ok(isProvenFreeFamily('opencode-anonymous-free') && !isProvenFreeFamily('codex-responses') && !isProvenFreeFamily('codex-openai'));
+  for (const family of ['codex-openai', 'claude-anthropic', 'codex-responses', null] as const) {
+    await refusedAsync(() => requireStrictRoute({ family, provider: OR, model: FREE, env: {}, args: [], cwd: '/', missionDir: '/', freeOnly: true }), /free-only/);
   }
 });
 

@@ -132,6 +132,22 @@ function identifyProvider(id: string): ProfileEvidence | null {
     family: policy.family, qualified: policy.qualifiedVersions ?? null, provider: entry.profile.providerConfig ?? null };
 }
 
+/** The route family a backend id DECLARES, from its profile alone: no binary, sign-in or
+ * capability is consulted, so a provider that is momentarily unavailable (the reason a
+ * fallback fires) is still known for what it was asked to be (free-only-policy.ts). */
+export function declaredRouteFamily(id: string): StrictRouteFamily | null {
+  try {
+    const base = baseBackendId(id);
+    const profile = installedProfiles().find((row) => row.id === id || row.id === base);
+    if (!profile) return null;
+    const file = isFileProfile(profile.id);
+    const policy = file
+      ? (auditedEndpoint(profile.providerConfig) ? codexResponsesProbe() : null)
+      : (profile.providerConfig || profile.custom ? null : auditedLocalProbe(base));
+    return policy && familyDialect(policy.family) === profile.dialect ? policy.family : null;
+  } catch { return null; }
+}
+
 /** What the launch binds its route to (strict-route.ts), or null when unqualified. */
 export function strictRouteBinding(id: string): { family: StrictRouteFamily; provider: CodexProviderConfig | null } | null {
   try {

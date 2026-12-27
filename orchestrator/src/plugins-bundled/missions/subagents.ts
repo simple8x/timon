@@ -202,6 +202,7 @@ export function createSubagentRunner({
       const timeout = setTimeout(() => controller.abort(expired()), input.timeout_ms);
       const attempt = (requested: Target, resolved: string) => enqueue({
         backend: resolved, model: requested.model, prompt: input.prompt,
+        ...(caller.missionId ? { missionId: caller.missionId } : {}),
         instructions: format.instructions,
         images: input.images,
         ...(format.outputSchema ? { outputSchema: format.outputSchema } : {}),

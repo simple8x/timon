@@ -65,7 +65,7 @@ test('probe 3a: a router slug (openrouter/free) is never approved, even with zer
     writeFileSync(join(dir, 'config.toml'), providerToml);
     await assert.rejects(route.requireStrictRoute({
       family: 'codex-responses', provider: OR, model: 'openrouter/free', env: { CODEX_HOME: dir, [OR.envKey]: KEY },
-      args: ['exec', '-c', 'web_search=disabled', '--model', 'openrouter/free', '-'], cwd: dir, missionDir: dir, freeOnly: true,
+      args: ['exec', '-c', 'web_search=disabled', '--model', 'openrouter/free', '-'], cwd: dir, missionDir: dir, freeOnly: false,
     } as never, deps(dir, 'openrouter/free')));
   } finally { reset(); rmSync(dir, { recursive: true, force: true }); }
 });
@@ -78,7 +78,7 @@ test('probe 3b: the key checked at preflight is the key the process gets (swap b
     const env: NodeJS.ProcessEnv = { CODEX_HOME: dir, [OR.envKey]: KEY };
     const grant = await route.requireStrictRoute({
       family: 'codex-responses', provider: OR, model: FREE, env, args: ['exec', '-c', 'web_search=disabled', '--model', FREE, '-'],
-      cwd: dir, missionDir: dir, freeOnly: true,
+      cwd: dir, missionDir: dir, freeOnly: false,
     } as never, deps(dir));
     env[OR.envKey] = OTHER_KEY;
     assert.throws(grant.witness, (error: Error) => !error.message.includes(KEY) && !error.message.includes(OTHER_KEY));
@@ -92,8 +92,54 @@ test('probe 3c: a billed extra (hosted web search) cannot be left on for a free 
     writeFileSync(join(dir, 'config.toml'), providerToml);
     for (const args of [['exec', '--model', FREE, '-'], ['exec', '-c', 'web_search=disabled', '-c', 'web_search="live"', '--model', FREE, '-'], ['exec', '-c', 'web_search=disabled', '--search', '--model', FREE, '-']]) {
       await assert.rejects(route.requireStrictRoute({
-        family: 'codex-responses', provider: OR, model: FREE, env: { CODEX_HOME: dir, [OR.envKey]: KEY }, args, cwd: dir, missionDir: dir, freeOnly: true,
+        family: 'codex-responses', provider: OR, model: FREE, env: { CODEX_HOME: dir, [OR.envKey]: KEY }, args, cwd: dir, missionDir: dir, freeOnly: false,
       } as never, deps(dir)), undefined, args.join(' '));
     }
   } finally { reset(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- Round 4 probes (owner audit of dd56ab26) -------------------------------------------------
+// Each one asks the revision under test for its own decision, through whichever policy API it has.
+
+async function decideFreeOnly(scope: { agentName: string; missionId: string; taskId?: string }, agentFamily: string): Promise<boolean> {
+  const policy = await import('./free-only-policy.js').catch(() => null);
+  if (policy) return policy.freeOnlyFor(scope);
+  const legacy = route as unknown as { strictFreeOnly?: (id: string, family: string | null) => boolean };
+  return legacy.strictFreeOnly ? legacy.strictFreeOnly(scope.missionId, agentFamily) : false;
+}
+
+test('probe 4: agent on Codex, task asked for opencode, a fallback rewrites the task before its first spawn: still free-only', async () => {
+  await import('../tests/helpers/claude-provider.js');
+  await import('./agent.js');
+  const { dbApi } = await import('./db.js');
+  const { upsertAgent } = await import('./agent.js');
+  const flag = process.env.TIMON_MCP_HARD_ALLOWLIST;
+  process.env.TIMON_MCP_HARD_ALLOWLIST = '1';
+  try {
+    upsertAgent({ name: 'probe-codex-agent', system_prompt: 'test', config: { backend: 'codex', cwd: tmpdir(), permission_mode: 'acceptEdits', skills: [], mcp_servers: [], memory_scope: 'NONE' } });
+    const taskId = `probe-task-${Date.now()}`;
+    dbApi.createTask(taskId, 'free task', 'probe-codex-agent', { backendOverride: 'opencode', modelOverride: 'opencode/free' });
+    // The selector's move, before any mission of the task existed.
+    dbApi.setTaskLlm(taskId, 'codex', 'gpt-5.6-sol');
+    assert.equal(await decideFreeOnly({ agentName: 'probe-codex-agent', missionId: `probe-mission-${Date.now()}`, taskId }, 'codex-openai'), true);
+  } finally { if (flag === undefined) delete process.env.TIMON_MCP_HARD_ALLOWLIST; else process.env.TIMON_MCP_HARD_ALLOWLIST = flag; }
+});
+
+test('probe 5: a daemon one-shot (summary/dreaming path) under the operator free-only switch never reaches a paid provider', async () => {
+  await import('../tests/helpers/claude-provider.js');
+  await import('./agent.js');
+  const { oneShotPrompt } = await import('./summary.js');
+  const { getHost } = await import('./host/index.js');
+  const host = getHost(), originalSpawn = host.spawn;
+  let spawned = 0;
+  const flag = process.env.TIMON_STRICT_FREE_ONLY;
+  process.env.TIMON_STRICT_FREE_ONLY = '1';
+  try {
+    host.spawn = (() => { spawned++; throw Error('a paid one-shot was started'); }) as typeof host.spawn;
+    await assert.rejects(oneShotPrompt('probe-dreamer', { backend: 'claude', model: 'sonnet', cwd: tmpdir() } as never, 'summarise', 'system'), /free-only/);
+    assert.equal(spawned, 0);
+  } finally {
+    host.spawn = originalSpawn;
+    if (flag === undefined) delete process.env.TIMON_STRICT_FREE_ONLY; else process.env.TIMON_STRICT_FREE_ONLY = flag;
+  }
 });

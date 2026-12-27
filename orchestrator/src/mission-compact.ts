@@ -24,6 +24,7 @@
  * queued, it would start minutes later with no one watching, and the user can
  * just as well press again once the turn is over.
  */
+import { requireFreeOnlyInference } from './free-only-policy.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getTurnState, loadConfig, registerCompactionHook, respawnWithResume, sendToAgent } from './agent.js';
@@ -440,6 +441,8 @@ export function defaultCompactDeps(): CompactDeps {
     turnActive: (missionId) => getTurnState(missionId)?.turnActive === true,
     async runNativeCompact(missionId, backendName, run, timeoutMs, signal) {
       const mission = dbApi.getMission(missionId);
+      // Native compaction is an inference too: a free-only mission's goes nowhere unproven.
+      requireFreeOnlyInference({ agentName: mission?.agent_name ?? null, missionId }, null, 'native compaction');
       if (!mission?.session_id) return 'not_resumable';
       const backend = getBackend(backendName);
       const pluginId = backendOwnerPlugin(backendName);
