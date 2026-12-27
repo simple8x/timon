@@ -2328,6 +2328,10 @@ async function dispatchTick(tick: DispatchWaitTick): Promise<void> {
       // expires, and a task that kept the fallback carved in stone would
       // stay on it well after the quota returns.
       const planned = spec.backend ?? loadConfig(effectiveAgentName).backend ?? defaultBackendName();
+      // What this task asks to run on, before any redirect: a free request makes it free-only
+      // for good (db.ts), and its mission inherits that before the first spawn. A failed
+      // write throws: the task is not launched.
+      dbApi.recordTaskRouteRequest(taskId, planned);
       const redirect = await redirectTaskSpawn(
         planned,
         // The scope is the task's TYPE: a long project may want its

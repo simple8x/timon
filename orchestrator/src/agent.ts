@@ -27,7 +27,7 @@ import {
 } from './paths.js';
 import { appendDatedLog } from './log-file.js';
 import { createNotification, notificationsEnabled } from './notifications.js';
-import { db, dbApi, setRouteObserver, type MissionRow, type RenamedAgentTrigger, type Source, type MemoryRuleRow, type WorkflowRunRow } from './db.js';
+import { db, dbApi, setRoutePolicy, type MissionRow, type RenamedAgentTrigger, type Source, type MemoryRuleRow, type WorkflowRunRow } from './db.js';
 import { assistantCostDelta, newCostTally, resultCostDelta, type CostTally } from './mission-cost.js';
 import { originFromSpawnSource, type UserEventOrigin } from './user-origin.js';
 import type { PromptPresentation } from './prompt-presentation.js';
@@ -163,7 +163,7 @@ import { closeLaunchSeal, openLaunchSeal } from './backends/launch-seal.js';
 import { assertSpawnPinned, buildSealedSpawn } from './backends/sealed-spawn.js';
 import { declaredRouteFamily, requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
 import { isProvenFreeFamily, requireStrictRoute, strictRouteArgs } from './strict-route.js';
-import { freeOnlyFor, markFreeOnly, noteRoute, requireFreeOnlyInference, setFreeOnlyReaders } from './free-only-policy.js';
+import { backendAsksFree, freeOnlyFor, requireFreeOnlyInference, setFreeOnlyReaders } from './free-only-policy.js';
 import { parkProviderScratch } from './backends/provider-scratch.js';
 import { packageCacheEnv } from './backends/package-cache-env.js';
 import { launchBackendName, launchForMission, replaceMissionLaunch, resolveLaunchBackend } from './backends/account-launch.js';
@@ -2852,27 +2852,32 @@ async function spawnMissionProcess(
   // The actual resolved executable and the environment it will receive, not a
   // cached doctor verdict or an earlier host's sign-in. This check is local only.
   let routeAfterExit: (() => Promise<string | null>) | undefined;
-  if (strictWrite) {
+  // R6: whatever selector picked this backend (fallback, series rule, pool, override), a
+  // free-only mission launches on a route proven free or not at all, and that route is
+  // imposed on its environment whether or not strict Timon is on (free-only-policy.ts).
+  const freeOnly = freeOnlyFor({ agentName, missionId });
+  if (strictWrite || freeOnly) {
     try {
       // The route first: for opencode it is what Timon imposes on this environment,
       // which the provider check below then reads (strict-route.ts).
       const bound = strictRouteBinding(backend.name);
-      // R6: whatever selector picked this backend (fallback, series rule, pool, override), a
-      // free-only mission launches on a free route or not at all.
-      const freeOnly = freeOnlyFor({ agentName, missionId });
       const route = await requireStrictRoute({
         family: bound?.family ?? null, provider: bound?.provider ?? null, model: spawnOpts.cfg.model,
         env: procEnv, args: spec.args, cwd: cwd ?? null, missionDir: tmpDir, freeOnly,
       });
       if (isProvenFreeFamily(route.evidence.family)) {
-        markFreeOnly('mission', missionId);
+        dbApi.markMissionFreeOnly(missionId);
         const task = dbApi.getTaskByMission(missionId);
-        if (task) markFreeOnly('task', task.id);
+        if (task) dbApi.markTaskFreeOnly(task.id);
       }
-      const witness = await requireStrictProvider(backend.name, backendBin, procEnv);
-      witness();
-      route.witness();
-      requireStrictFence(launch.fence);
+      if (strictWrite) {
+        const witness = await requireStrictProvider(backend.name, backendBin, procEnv);
+        witness();
+        route.witness();
+        requireStrictFence(launch.fence);
+      } else {
+        route.witness();
+      }
       routeAfterExit = route.afterExit;
       const e = route.evidence;
       process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ${e.family} provider=${e.provider} endpoint=${e.endpoint} model=${e.model ?? 'default'} credential=${e.credential} cost=${e.cost} tools=${e.toolCalling} policy=${e.policy}\n`);
@@ -8540,11 +8545,25 @@ function abandonTurnRetry(missionId: string, reason: string): void {
 
 // The free-only policy reads the agent, the task and the route family through the daemon (free-only-policy.ts).
 setFreeOnlyReaders({
-  // The configured name, not the live registry's: a backend that is momentarily off is still what was asked.
   agentBackend: (name) => { try { return loadConfig(name).backend ?? defaultBackendName(); } catch { return null; } },
   familyOf: (backend) => declaredRouteFamily(backend),
-  taskOfMission: (missionId) => dbApi.getTaskByMission(missionId) ?? null,
+  mission: (missionId) => {
+    const row = dbApi.getMission(missionId);
+    if (!row) return null;
+    let metaTask: unknown = null;
+    try { metaTask = row.source_meta ? (JSON.parse(row.source_meta) as { task_id?: unknown }).task_id : null; } catch { /* not JSON */ }
+    const taskId = dbApi.getTaskByMission(missionId)?.id ?? (typeof metaTask === 'string' ? metaTask : null);
+    return { free_only: row.free_only ?? 0, backend_override: row.backend_override ?? null, task_id: taskId };
+  },
   task: (taskId) => dbApi.getTask(taskId) ?? null,
-  missionBackend: (missionId) => dbApi.getMission(missionId)?.backend_override ?? null,
 });
-setRouteObserver((kind, id, backends, agentName) => noteRoute(kind, id, backends, agentName));
+// The database records each free request in the statement that makes it (db.ts triggers).
+setRoutePolicy({
+  backendFree: (backend) => backendAsksFree(backend),
+  // An agent that does not exist asked for nothing; the launch reads it again (and fails closed).
+  agentFree: (name) => {
+    let backend: string | undefined;
+    try { backend = loadConfig(name).backend ?? defaultBackendName(); } catch { return false; }
+    return !!backend && backendAsksFree(backend);
+  },
+});

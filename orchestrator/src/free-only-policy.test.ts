@@ -6,13 +6,13 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freeOnlyFor, isMarkedFreeOnly, markFreeOnly, noteRoute, requireFreeOnlyInference, type PolicyReaders } from './free-only-policy.js';
+import { freeOnlyFor, requireFreeOnlyInference, type PolicyReaders } from './free-only-policy.js';
 import { applyOpencodeOneShotRoute } from './strict-route.js';
 
 const FAMILIES: Record<string, 'codex-openai' | 'claude-anthropic' | 'opencode-anonymous-free' | 'codex-responses'> = {
   codex: 'codex-openai', claude: 'claude-anthropic', opencode: 'opencode-anonymous-free', 'or-free': 'codex-responses',
 };
-const STRICT = { TIMON_MCP_HARD_ALLOWLIST: '1' } as NodeJS.ProcessEnv;
+const PLAIN = {} as NodeJS.ProcessEnv;
 let seq = 0;
 const uid = (prefix: string) => `${prefix}-${process.pid}-${Date.now()}-${seq++}`;
 
@@ -20,9 +20,8 @@ function readers(over: Partial<PolicyReaders> = {}): PolicyReaders {
   return {
     agentBackend: () => 'codex',
     familyOf: (backend) => FAMILIES[backend] ?? null,
-    taskOfMission: () => null,
+    mission: () => null,
     task: () => null,
-    missionBackend: () => null,
     ...over,
   };
 }
@@ -35,36 +34,18 @@ async function withEnv<T>(vars: Record<string, string | undefined>, body: () => 
   }
 }
 
-test('freeOnlyFor: every source that asked for a free route keeps the scope free-only; unknown means free-only', () => {
-  assert.equal(freeOnlyFor({ agentName: 'a', missionId: uid('m') }, {}, readers()), false, 'legacy mode: no policy');
-  assert.equal(freeOnlyFor({ agentName: 'a', missionId: uid('m') }, STRICT, readers()), false, 'paid everywhere');
+test('freeOnlyFor: every source that asked for a free route keeps the scope free-only, strict or not; unknown means free-only', () => {
+  assert.equal(freeOnlyFor({ agentName: 'a', missionId: uid('m') }, PLAIN, readers()), false, 'paid everywhere');
   assert.equal(freeOnlyFor({}, { TIMON_STRICT_FREE_ONLY: '1' }, readers()), true, 'operator switch');
-  assert.equal(freeOnlyFor({ agentName: 'a' }, STRICT, null), true, 'no readers');
-  assert.equal(freeOnlyFor({ agentName: 'a' }, STRICT, readers({ agentBackend: () => 'opencode' })), true, 'agent declared free');
-  assert.equal(freeOnlyFor({ agentName: 'a' }, STRICT, readers({ agentBackend: () => 'or-free' })), true, 'claimed free counts as asked');
-  const task = uid('t');
-  assert.equal(freeOnlyFor({ taskId: task }, STRICT, readers({ task: () => ({ id: task, backend_override: 'opencode' }) })), true, 'task override');
-  const mission = uid('m');
-  assert.equal(freeOnlyFor({ missionId: mission }, STRICT, readers({ taskOfMission: () => ({ id: task, backend_override: 'opencode' }) })), true, 'task of the mission');
-  assert.equal(freeOnlyFor({ missionId: mission }, STRICT, readers({ missionBackend: () => 'opencode' })), true, 'mission override');
-  markFreeOnly('task', task);
-  assert.equal(freeOnlyFor({ missionId: mission }, STRICT, readers({ taskOfMission: () => ({ id: task, backend_override: 'codex' }) })), true, 'task mark outlives a rewrite');
-  markFreeOnly('mission', mission);
-  assert.equal(freeOnlyFor({ missionId: mission }, STRICT, readers()), true, 'mission mark');
-  assert.equal(freeOnlyFor({ agentName: 'a' }, STRICT, readers({ agentBackend: () => { throw Error('db gone'); } })), true, 'unreadable');
-  assert.equal(isMarkedFreeOnly('mission', '../escape'), true, 'an id that cannot be checked is free-only');
-});
-
-test('noteRoute marks a task or mission that was ever asked for a free route, and nothing else', async () => {
-  await withEnv({ TIMON_MCP_HARD_ALLOWLIST: '1' }, () => {
-    const paid = uid('t'), free = uid('t'), viaAgent = uid('m');
-    noteRoute('task', paid, ['codex', null], 'a', readers());
-    noteRoute('task', free, ['opencode', 'codex'], 'a', readers());
-    noteRoute('mission', viaAgent, [], 'a', readers({ agentBackend: () => 'opencode' }));
-    assert.equal(isMarkedFreeOnly('task', paid), false);
-    assert.equal(isMarkedFreeOnly('task', free), true);
-    assert.equal(isMarkedFreeOnly('mission', viaAgent), true);
-  });
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, null), true, 'no readers');
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentBackend: () => 'opencode' })), true, 'agent declared free');
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentBackend: () => 'or-free' })), true, 'claimed free counts as asked');
+  assert.equal(freeOnlyFor({ taskId: 't' }, PLAIN, readers({ task: () => ({ backend_override: 'opencode' }) })), true, 'task override');
+  assert.equal(freeOnlyFor({ taskId: 't' }, PLAIN, readers({ task: () => ({ free_only: 1, backend_override: 'codex' }) })), true, 'task record outlives a rewrite');
+  assert.equal(freeOnlyFor({ missionId: 'm' }, PLAIN, readers({ mission: () => ({ free_only: 1 }) })), true, 'mission record');
+  assert.equal(freeOnlyFor({ missionId: 'm' }, PLAIN, readers({ mission: () => ({ backend_override: 'opencode' }) })), true, 'mission override');
+  assert.equal(freeOnlyFor({ missionId: 'm' }, PLAIN, readers({ mission: () => ({ task_id: 't' }), task: () => ({ free_only: 1 }) })), true, 'task named by the mission');
+  assert.equal(freeOnlyFor({ agentName: 'a' }, PLAIN, readers({ agentBackend: () => { throw Error('db gone'); } })), true, 'unreadable');
 });
 
 test('requireFreeOnlyInference: a free-only scope takes only a route proven free before any request', async () => {
@@ -81,7 +62,7 @@ test('db: task creation, task/series LLM changes, mission creation and mission o
   await import('../tests/helpers/claude-provider.js');
   const { upsertAgent } = await import('./agent.js');
   const { dbApi } = await import('./db.js');
-  await withEnv({ TIMON_MCP_HARD_ALLOWLIST: '1' }, () => {
+  await withEnv({ TIMON_MCP_HARD_ALLOWLIST: undefined }, () => {
     const base = { cwd: tmpdir(), permission_mode: 'acceptEdits' as const, skills: [], mcp_servers: [], memory_scope: 'NONE' as const };
     upsertAgent({ name: 'fo-codex', system_prompt: 't', config: { backend: 'codex', ...base } });
     upsertAgent({ name: 'fo-opencode', system_prompt: 't', config: { backend: 'opencode', ...base } });
@@ -116,7 +97,7 @@ test('db: a series LLM switch records the free request of each task it rewrites'
   await import('../tests/helpers/claude-provider.js');
   const { dbApi } = await import('./db.js');
   const { upsertAgent } = await import('./agent.js');
-  await withEnv({ TIMON_MCP_HARD_ALLOWLIST: '1' }, () => {
+  await withEnv({ TIMON_MCP_HARD_ALLOWLIST: undefined }, () => {
     upsertAgent({ name: 'fo-series', system_prompt: 't', config: { backend: 'codex', cwd: tmpdir(), permission_mode: 'acceptEdits', skills: [], mcp_servers: [], memory_scope: 'NONE' } });
     const series = uid('fo-series');
     const task = uid('fo-series-task');
@@ -134,11 +115,13 @@ test('one-shot: a mission-scoped daemon prompt (summary, memory) of a free-only 
   const { getHost } = await import('./host/index.js');
   const host = getHost(), original = host.spawn;
   let spawned = 0;
+  const { dbApi } = await import('./db.js');
   const mission = uid('fo-oneshot');
-  markFreeOnly('mission', mission);
+  dbApi.createMission(mission, 'fo-summary', 'x');
+  dbApi.markMissionFreeOnly(mission);
   try {
     host.spawn = (() => { spawned++; throw Error('paid one-shot started'); }) as typeof host.spawn;
-    await withEnv({ TIMON_MCP_HARD_ALLOWLIST: '1' }, async () => {
+    await withEnv({ TIMON_MCP_HARD_ALLOWLIST: undefined }, async () => {
       await assert.rejects(oneShotPrompt('fo-summary', { backend: 'claude', model: 'sonnet', cwd: tmpdir() } as never, 'p', 's', undefined, undefined, { missionId: mission }), /free-only one-shot/);
     });
     assert.equal(spawned, 0);
@@ -152,11 +135,13 @@ test('sub-agent: a free-only mission\'s sub-agent prompt is refused before any s
   const { getHost } = await import('./host/index.js');
   const host = getHost(), original = host.spawn;
   let spawned = 0;
+  const { dbApi } = await import('./db.js');
   const mission = uid('fo-sub');
-  markFreeOnly('mission', mission);
+  dbApi.createMission(mission, 'fo-sub', 'x');
+  dbApi.markMissionFreeOnly(mission);
   try {
     host.spawn = (() => { spawned++; throw Error('paid sub-agent started'); }) as typeof host.spawn;
-    await withEnv({ TIMON_MCP_HARD_ALLOWLIST: '1' }, async () => {
+    await withEnv({ TIMON_MCP_HARD_ALLOWLIST: undefined }, async () => {
       await assert.rejects(runMinimalPrompt({ backend: 'claude', model: 'sonnet', prompt: 'p', instructions: 's', missionId: mission } as never, new AbortController().signal), /free-only sub-agent/);
     });
     assert.equal(spawned, 0);
@@ -170,9 +155,9 @@ test('native compaction: a free-only mission is never compacted through an unpro
   const { dbApi } = await import('./db.js');
   const mission = uid('fo-compact');
   dbApi.createMission(mission, 'fo-compactor', 'x');
-  markFreeOnly('mission', mission);
+  dbApi.markMissionFreeOnly(mission);
   let ran = 0;
-  await withEnv({ TIMON_MCP_HARD_ALLOWLIST: '1' }, async () => {
+  await withEnv({ TIMON_MCP_HARD_ALLOWLIST: undefined }, async () => {
     await assert.rejects(Promise.resolve().then(() => defaultCompactDeps().runNativeCompact!(mission, 'claude', (() => { ran++; }) as never, 1_000, new AbortController().signal)), /free-only native compaction/);
   });
   assert.equal(ran, 0);
@@ -212,4 +197,51 @@ test('one-shot opencode route: a fresh home per call, tools denied, home removed
   assert.throws(() => applyOpencodeOneShotRoute({}, 'openrouter/x:free', ['acp'], home, { home: () => home, platform: 'linux', retainingRoots: () => home }), /opencode|model/i);
   // The anonymous route may retain prompts: a project the operator did not list sends nothing.
   assert.throws(() => applyOpencodeOneShotRoute({}, 'opencode/free-model', ['acp'], home, { home: () => home, platform: 'linux', retainingRoots: () => '' }), /retain/);
+});
+
+test('db: the free-only record is never cleared, a policy that cannot answer records free-only, every writer is covered, a failed record fails the change', async () => {
+  await import('../tests/helpers/claude-provider.js');
+  const { upsertAgent } = await import('./agent.js');
+  const { db, dbApi, setRoutePolicy } = await import('./db.js');
+  const { backendAsksFree } = await import('./free-only-policy.js');
+  const base = { cwd: tmpdir(), permission_mode: 'acceptEdits' as const, skills: [], mcp_servers: [], memory_scope: 'NONE' as const };
+  upsertAgent({ name: 'fo-paid', system_prompt: 't', config: { backend: 'codex', ...base } });
+  upsertAgent({ name: 'fo-free', system_prompt: 't', config: { backend: 'opencode', ...base } });
+  const freeOnlyOf = (table: 'tasks' | 'missions', id: string) => (db.prepare(`SELECT free_only FROM ${table} WHERE id = ?`).get(id) as { free_only: number }).free_only;
+
+  const task = uid('fo-sticky');
+  dbApi.createTask(task, 'x', 'fo-free', {});
+  assert.equal(freeOnlyOf('tasks', task), 1, 'agent on a free route at creation');
+  assert.throws(() => db.prepare(`UPDATE tasks SET free_only = 0 WHERE id = ?`).run(task), /cannot be cleared/);
+
+  const reassigned = uid('fo-reassign');
+  dbApi.createTask(reassigned, 'x', 'fo-paid', {});
+  assert.equal(freeOnlyOf('tasks', reassigned), 0);
+  db.prepare(`UPDATE tasks SET agent_name = 'fo-free' WHERE id = ?`).run(reassigned);
+  db.prepare(`UPDATE tasks SET agent_name = 'fo-paid' WHERE id = ?`).run(reassigned);
+  assert.equal(freeOnlyOf('tasks', reassigned), 1, 'any writer of the agent column (kanban update) is recorded');
+
+  const mission = uid('fo-mission-insert');
+  dbApi.createMission(mission, 'fo-paid', 'x', { channel: 'dispatcher', meta: { task_id: task } });
+  assert.equal(freeOnlyOf('missions', mission), 1, 'a mission inherits its task before its first spawn');
+  const linked = uid('fo-mission-link');
+  dbApi.createMission(linked, 'fo-paid', 'x');
+  db.prepare(`UPDATE tasks SET mission_id = ? WHERE id = ?`).run(linked, task);
+  assert.equal(freeOnlyOf('missions', linked), 1, 'a task linked to a mission hands its record over');
+
+  const policyDown = uid('fo-down');
+  dbApi.createTask(policyDown, 'x', 'fo-paid', {});
+  setRoutePolicy({ backendFree: () => { throw Error('registry unreadable'); }, agentFree: () => { throw Error('registry unreadable'); } });
+  try { dbApi.setTaskLlm(policyDown, 'codex', null); } finally {
+    setRoutePolicy({ backendFree: (b) => backendAsksFree(b), agentFree: () => false });
+  }
+  assert.equal(freeOnlyOf('tasks', policyDown), 1, 'cannot tell: free-only');
+
+  const fresh = uid('fo-atomic');
+  dbApi.createTask(fresh, 'x', 'fo-paid', {});
+  db.exec(`CREATE TEMP TRIGGER fo_fail_write BEFORE UPDATE OF free_only ON tasks BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`);
+  try {
+    assert.throws(() => dbApi.setTaskLlm(fresh, 'opencode', null), /disk I\/O error/, 'the record cannot be written: the change fails');
+  } finally { db.exec(`DROP TRIGGER fo_fail_write`); }
+  assert.equal(dbApi.getTask(fresh)?.backend_override ?? null, null, 'nothing changed');
 });

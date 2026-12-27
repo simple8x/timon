@@ -143,3 +143,60 @@ test('probe 5: a daemon one-shot (summary/dreaming path) under the operator free
     if (flag === undefined) delete process.env.TIMON_STRICT_FREE_ONLY; else process.env.TIMON_STRICT_FREE_ONLY = flag;
   }
 });
+
+// ---- Round 5 probes (owner audit of 3d4322eb) -------------------------------------------------
+
+async function policyScenario(strict: boolean, body: (deps: { dbApi: typeof import('./db.js')['dbApi']; freeOnlyFor: typeof import('./free-only-policy.js')['freeOnlyFor'] }) => void | Promise<void>): Promise<void> {
+  await import('../tests/helpers/claude-provider.js');
+  await import('./agent.js');
+  const { dbApi } = await import('./db.js');
+  const { upsertAgent } = await import('./agent.js');
+  const { freeOnlyFor } = await import('./free-only-policy.js');
+  const flag = process.env.TIMON_MCP_HARD_ALLOWLIST, global = process.env.TIMON_STRICT_FREE_ONLY;
+  if (strict) process.env.TIMON_MCP_HARD_ALLOWLIST = '1'; else delete process.env.TIMON_MCP_HARD_ALLOWLIST;
+  delete process.env.TIMON_STRICT_FREE_ONLY;
+  try {
+    upsertAgent({ name: 'probe-r5-codex', system_prompt: 'test', config: { backend: 'codex', cwd: tmpdir(), permission_mode: 'acceptEdits', skills: [], mcp_servers: [], memory_scope: 'NONE' } });
+    await body({ dbApi, freeOnlyFor });
+  } finally {
+    if (flag === undefined) delete process.env.TIMON_MCP_HARD_ALLOWLIST; else process.env.TIMON_MCP_HARD_ALLOWLIST = flag;
+    if (global !== undefined) process.env.TIMON_STRICT_FREE_ONLY = global;
+  }
+}
+
+test('probe 6: the dispatcher\'s mission of a free-only task, before the task names it, reads the task\'s policy', async () => {
+  await policyScenario(true, ({ dbApi, freeOnlyFor }) => {
+    const taskId = `probe6-task-${Date.now()}`, missionId = `probe6-mission-${Date.now()}`;
+    dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode' });
+    dbApi.setTaskLlm(taskId, 'codex', null);
+    // What the dispatcher does at first spawn: the mission names its task in its source only.
+    dbApi.createMission(missionId, 'probe-r5-codex', 'x', { channel: 'dispatcher', meta: { task_id: taskId } });
+    assert.equal(freeOnlyFor({ agentName: 'probe-r5-codex', missionId }), true);
+  });
+});
+
+test('probe 7: a free-only record that cannot be written never lets a switch to a paid model through', async () => {
+  const { TIMON_HOME } = await import('./paths.js');
+  // Whatever store the revision uses outside its database cannot be written.
+  mkdirSync(join(TIMON_HOME, 'strict'), { recursive: true });
+  rmSync(join(TIMON_HOME, 'strict', 'free-only'), { recursive: true, force: true });
+  writeFileSync(join(TIMON_HOME, 'strict', 'free-only'), 'not a directory');
+  try {
+    await policyScenario(true, ({ dbApi, freeOnlyFor }) => {
+      const taskId = `probe7-task-${Date.now()}`;
+      dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode' });
+      let switched = false;
+      try { switched = dbApi.setTaskLlm(taskId, 'codex', null); } catch { /* refused: fine */ }
+      assert.ok(!switched || freeOnlyFor({ taskId }), 'switched to a paid model with no free-only record');
+    });
+  } finally { rmSync(join(TIMON_HOME, 'strict', 'free-only'), { force: true }); }
+});
+
+test('probe 8: free-only holds with the strict writer flag off', async () => {
+  await policyScenario(false, ({ dbApi, freeOnlyFor }) => {
+    const taskId = `probe8-task-${Date.now()}`;
+    dbApi.createTask(taskId, 'free task', 'probe-r5-codex', { backendOverride: 'opencode' });
+    dbApi.setTaskLlm(taskId, 'codex', null);
+    assert.equal(freeOnlyFor({ taskId }), true);
+  });
+});

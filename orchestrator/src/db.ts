@@ -206,18 +206,18 @@ type MissionProjectResolver = (
 const taskColumnOnly: MissionProjectResolver = (taskProject) => taskProject?.trim() || null;
 let missionProjectResolver: MissionProjectResolver = taskColumnOnly;
 
-/** Told what a task asked for (its own LLM override and its agent) at creation and BEFORE
- *  every change of that override: the strict free-only policy (`free-only-policy.ts`) marks a
- *  task that asked for a free route, so no later rewrite (a fallback included) erases it. */
-type RouteObserver = (kind: 'task' | 'mission', id: string, backends: ReadonlyArray<string | null>, agentName: string | null) => void;
-let routeObserver: RouteObserver | null = null;
-/** Told of every LLM a task or mission was ever asked to run on, before the row changes. */
-export function setRouteObserver(fn: RouteObserver | null): void { routeObserver = fn; }
-function noteTaskRoute(taskId: string, backends: ReadonlyArray<string | null>, agentName: string | null): void {
-  try { routeObserver?.('task', taskId, backends, agentName); } catch { /* the launch gate re-derives and fails closed */ }
-}
-function noteMissionRoute(missionId: string, backends: ReadonlyArray<string | null>, agentName: string | null): void {
-  try { routeObserver?.('mission', missionId, backends, agentName); } catch { /* the launch gate re-derives and fails closed */ }
+/** The strict free-only policy (`free-only-policy.ts`) as the database needs it: does this
+ *  backend, or this agent's backend, ask for a free route? Installed by the daemon (agent.ts).
+ *  The answer is written by triggers in the same statement as the row change, so no writer,
+ *  present or future, can change a task's or mission's LLM without recording the request, and
+ *  a failed write changes nothing. Without a policy installed nothing launches (db alone). */
+export type RoutePolicy = { backendFree(backend: string): boolean; agentFree(agentName: string): boolean };
+let routePolicy: RoutePolicy | null = null;
+function askFree(kind: 'backend' | 'agent', name: unknown): number {
+  if (typeof name !== 'string' || !name) return 0;
+  if (!routePolicy) return 0;
+  try { return (kind === 'backend' ? routePolicy.backendFree(name) : routePolicy.agentFree(name)) ? 1 : 0; }
+  catch { return 1; } // cannot tell: free-only (fail closed)
 }
 
 export function setMissionProjectResolver(fn: MissionProjectResolver | null): void {
@@ -2944,6 +2944,64 @@ if (!taskCols.includes('remote_origin')) db.exec(`ALTER TABLE tasks ADD COLUMN r
 // standby finds it although its owner is the account (`plugin-standby.ts`).
 // Written by the plugin facade alone, at creation. NULL = nothing to say.
 if (!taskCols.includes('source_meta')) db.exec(`ALTER TABLE tasks ADD COLUMN source_meta TEXT`);
+
+// ── Free-only policy, durable (strict-route R6, free-only-policy.ts) ─────────────────────
+// A task or mission that was EVER asked to run on a free route keeps free_only = 1: set by
+// triggers in the very statement that inserts the row or changes its LLM or agent, inherited
+// by the mission a task launches (before its first spawn, through source_meta.task_id), and
+// never cleared. A failed write fails the whole statement: no LLM change without its record.
+if (!taskCols.includes('free_only')) db.exec(`ALTER TABLE tasks ADD COLUMN free_only INTEGER NOT NULL DEFAULT 0`);
+if (!(db.prepare(`PRAGMA table_info(missions)`).all() as { name: string }[]).some((c) => c.name === 'free_only')) {
+  db.exec(`ALTER TABLE missions ADD COLUMN free_only INTEGER NOT NULL DEFAULT 0`);
+}
+db.function('timon_backend_free', { deterministic: false }, (backend: unknown) => askFree('backend', backend));
+db.function('timon_agent_free', { deterministic: false }, (agent: unknown) => askFree('agent', agent));
+const TASK_OF_MISSION_META = `CASE WHEN json_valid(NEW.source_meta) THEN json_extract(NEW.source_meta, '$.task_id') END`;
+db.exec(`
+DROP TRIGGER IF EXISTS free_only_sticky_task;
+CREATE TRIGGER free_only_sticky_task BEFORE UPDATE OF free_only ON tasks
+  WHEN OLD.free_only = 1 AND NEW.free_only IS NOT 1
+  BEGIN SELECT RAISE(ABORT, 'free_only cannot be cleared'); END;
+DROP TRIGGER IF EXISTS free_only_sticky_mission;
+CREATE TRIGGER free_only_sticky_mission BEFORE UPDATE OF free_only ON missions
+  WHEN OLD.free_only = 1 AND NEW.free_only IS NOT 1
+  BEGIN SELECT RAISE(ABORT, 'free_only cannot be cleared'); END;
+DROP TRIGGER IF EXISTS free_only_task_insert;
+CREATE TRIGGER free_only_task_insert AFTER INSERT ON tasks
+  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override) OR timon_agent_free(NEW.agent_name))
+  BEGIN UPDATE tasks SET free_only = 1 WHERE id = NEW.id; END;
+DROP TRIGGER IF EXISTS free_only_task_route;
+CREATE TRIGGER free_only_task_route AFTER UPDATE OF backend_override, agent_name ON tasks
+  WHEN NEW.free_only = 0 AND (timon_backend_free(OLD.backend_override) OR timon_backend_free(NEW.backend_override)
+    OR timon_agent_free(OLD.agent_name) OR timon_agent_free(NEW.agent_name))
+  BEGIN UPDATE tasks SET free_only = 1 WHERE id = NEW.id; END;
+DROP TRIGGER IF EXISTS free_only_task_to_mission;
+CREATE TRIGGER free_only_task_to_mission AFTER UPDATE OF free_only, mission_id ON tasks
+  WHEN NEW.free_only = 1 AND NEW.mission_id IS NOT NULL
+  BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.mission_id AND free_only = 0; END;
+DROP TRIGGER IF EXISTS free_only_mission_insert;
+CREATE TRIGGER free_only_mission_insert AFTER INSERT ON missions
+  WHEN NEW.free_only = 0 AND (timon_backend_free(NEW.backend_override) OR timon_agent_free(NEW.agent_name)
+    OR EXISTS (SELECT 1 FROM tasks WHERE id = ${TASK_OF_MISSION_META} AND free_only = 1))
+  BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.id; END;
+DROP TRIGGER IF EXISTS free_only_mission_route;
+CREATE TRIGGER free_only_mission_route AFTER UPDATE OF backend_override, agent_name ON missions
+  WHEN NEW.free_only = 0 AND (timon_backend_free(OLD.backend_override) OR timon_backend_free(NEW.backend_override)
+    OR timon_agent_free(OLD.agent_name) OR timon_agent_free(NEW.agent_name))
+  BEGIN UPDATE missions SET free_only = 1 WHERE id = NEW.id; END;
+`);
+const markTaskFreeOnlyStmt = db.prepare(`UPDATE tasks SET free_only = 1 WHERE id = ? AND free_only = 0`);
+const markMissionFreeOnlyStmt = db.prepare(`UPDATE missions SET free_only = 1 WHERE id = ? AND free_only = 0`);
+const recordTaskRequestStmt = db.prepare(`UPDATE tasks SET free_only = 1 WHERE id = ? AND free_only = 0 AND timon_backend_free(?)`);
+/** Installs the policy, then records open rows written before it existed (or before an upgrade). */
+export function setRoutePolicy(policy: RoutePolicy | null): void {
+  routePolicy = policy;
+  if (!policy) return;
+  db.exec(`UPDATE tasks SET free_only = 1 WHERE free_only = 0 AND status IN ('PENDING', 'BLOCKED')
+    AND (timon_backend_free(backend_override) OR timon_agent_free(agent_name))`);
+  db.exec(`UPDATE missions SET free_only = 1 WHERE free_only = 0 AND ended_at IS NULL
+    AND (timon_backend_free(backend_override) OR timon_agent_free(agent_name))`);
+}
 // One row per integration branch of a repository. The branch is created here
 // (state 'branch'); the later steps of the pull request pipeline fill the PR
 // columns and move the state to 'open', 'merged' or 'closed'. Keyed by the
@@ -3433,6 +3491,8 @@ export type TaskRow = {
   base_branch: string | null;
   merged_commit_sha: string | null;
   backend_override: string | null;
+  /** 1 once a free route was ever asked for (free-only-policy.ts); never cleared. */
+  free_only?: number;
   model_override: string | null;
   fallback_backend_override: string | null;
   fallback_model_override: string | null;
@@ -3706,6 +3766,7 @@ export type MissionRow = {
   summary_event_id: number | null;
   forked_from: string | null;
   backend_override: string | null;
+  free_only?: number;
   model_override: string | null;
   extra_skills: string | null;
   extra_mcp_servers: string | null;
@@ -7125,7 +7186,6 @@ export const dbApi = {
     if (opts.landing) setTaskLandingStmt.run(opts.landing, now, id);
     if (opts.parentTaskId) setTaskParentStmt.run(opts.parentTaskId, id);
     if (opts.chainStepId) setTaskChainStepStmt.run(opts.chainStepId, id);
-    noteTaskRoute(id, [opts.backendOverride ?? null], agentName);
     if (opts.announce !== false) bus.publish({ kind: 'task_created', taskId: id });
   },
   getTask(id: string, viewer?: DbViewer | null): TaskRow | undefined {
@@ -7735,6 +7795,13 @@ export const dbApi = {
     }
     publishTaskDiff(prev);
   },
+  /** A free route was asked for this task (the dispatcher's planned backend, before any
+   *  redirect): recorded durably; a failed write throws, so the launch does not happen. */
+  recordTaskRouteRequest(taskId: string, backend: string | null): void {
+    if (backend) recordTaskRequestStmt.run(taskId, backend);
+  },
+  markTaskFreeOnly(taskId: string): void { markTaskFreeOnlyStmt.run(taskId); },
+  markMissionFreeOnly(missionId: string): void { markMissionFreeOnlyStmt.run(missionId); },
   getTaskByMission(missionId: string): TaskRow | undefined {
     return getTaskByMissionStmt.get(missionId) as TaskRow | undefined;
   },
@@ -8289,8 +8356,6 @@ export const dbApi = {
    *  of the backend being left, and another CLI fails at launch on it. Only a
    *  PENDING task moves — one already picked up again keeps its mission. */
   setTaskLlm(id: string, backend: string, model: string | null): boolean {
-    const before = getTaskStmt.get(id) as TaskRow | undefined;
-    if (before) noteTaskRoute(id, [before.backend_override, backend], before.agent_name);
     return setTaskLlmStmt.run(backend, model, Date.now(), id).changes > 0;
   },
   /** Attach (or, with `null`, detach) the TO DO idea this task implements.
@@ -8671,12 +8736,6 @@ export const dbApi = {
     strict?: boolean,
   ): number {
     const flag = strict === undefined ? null : strict ? 1 : 0;
-    // Same rows as the update below, told before it rewrites them.
-    const affected = (db.prepare(
-      `SELECT id, agent_name, backend_override FROM tasks WHERE series_id = ? AND type = ? AND status IN ('PENDING', 'BLOCKED')
-        AND (? IS NULL OR strict_agent = ?)${planGroup === undefined ? '' : ' AND plan_group IS ?'}`,
-    ).all(...(planGroup === undefined ? [seriesId, type, flag, flag] : [seriesId, type, flag, flag, planGroup]))) as Array<{ id: string; agent_name: string; backend_override: string | null }>;
-    for (const row of affected) noteTaskRoute(row.id, [row.backend_override, backend], row.agent_name);
     if (planGroup === undefined) return setSeriesLlmStmt.run(backend, model, Date.now(), seriesId, type, flag, flag).changes;
     return setSeriesGroupLlmStmt.run(backend, model, Date.now(), seriesId, type, planGroup, flag, flag).changes;
   },
@@ -8811,8 +8870,6 @@ export const dbApi = {
       workflow?.runId ?? null,
       workflow?.nodeId ?? null,
     );
-    // The agent's LLM at creation is what the mission was asked to run on, whatever the agent becomes.
-    noteMissionRoute(id, [], agent);
     dbApi.indexMissionPrompt(id, mission, Date.now());
   },
   setMissionBrowserProfile(id: string, profileId: string | null): void {
@@ -9871,14 +9928,11 @@ export const dbApi = {
     backend: string | null,
     model: string | null,
   ): void {
-    const before = dbApi.getMission(id);
-    if (before) noteMissionRoute(id, [before.backend_override ?? null, backend], before.agent_name);
     setLlmOverridesStmt.run(backend, model, id);
   },
   /** A backend switch whose turn never started gives the row back as it found
    *  it, so the conversation resumes where it was and another try stays possible. */
   restoreMissionHandover(row: MissionRow): void {
-    noteMissionRoute(row.id, [row.backend_override ?? null], row.agent_name);
     restoreMissionHandoverStmt.run(
       row.backend_override, row.model_override, row.session_id, row.status, row.ended_at,
       row.exit_code, row.interrupted_reason, row.return_notified, row.id,
