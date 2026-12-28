@@ -4,7 +4,7 @@ import './test-home.js';
 import '../tests/helpers/paid-license.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
@@ -17,13 +17,23 @@ writeFileSync(join(bin, 'opencode'), `#!${process.execPath}
 const fs = require('node:fs');
 if (process.argv[2] === '--version') { console.log(fs.readFileSync(${JSON.stringify(versionFile)}, 'utf8')); process.exit(0); }
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+if (JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}').model === 'opencode/free-linger') process.on('SIGTERM', () => {});
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
   const m = JSON.parse(line);
   if (m.method === 'initialize') send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
-  else if (m.method === 'session/new') send({ id: m.id, result: { sessionId: 'ses-' + process.pid } });
+  else if (m.method === 'session/new') {
+    const asked = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}').model;
+    const actual = asked === 'opencode/missing-model' ? 'opencode/free-model' : (asked || 'anthropic/claude-sonnet');
+    send({ id: m.id, result: { sessionId: 'ses-' + process.pid, configOptions: [{ id: 'model', category: 'model', currentValue: actual, options: [{ value: actual }] }] } });
+  } else if (m.method === 'session/set_config_option' && m.params.configId === 'model' && m.params.value === 'opencode/missing-model') {
+    send({ id: m.id, error: { code: -32602, message: 'Invalid params: model not found' } });
+  }
   else if (m.method === 'session/prompt') {
-    send({ method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
-    send({ id: m.id, result: { stopReason: 'end_turn' } });
+    const reply = () => {
+      send({ method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+      send({ id: m.id, result: { stopReason: 'end_turn' } });
+    };
+    if (m.params.prompt.some((p) => p.text === 'first-slow')) setTimeout(reply, 300); else reply();
   } else if (m.id !== undefined && m.method) send({ id: m.id, result: {} });
 });
 `);
@@ -121,6 +131,42 @@ test('hot switch to a free model: the process started on the paid route never se
   } finally { end(id); }
 });
 
+test('a different anonymous model is relaunched under a fresh route before the next turn', { skip: !linux }, async () => {
+  const id = await agents.spawnAgent('fl.free', 'first');
+  try {
+    await idle(id);
+    await until(() => !!dbApi.getMission(id)!.session_id);
+    const before = launches.length;
+    const first = launches.at(-1)!;
+    const other = 'opencode/other-free';
+    const outcome = await agents.setMissionModel(id, other);
+    assert.equal(outcome?.status, 'persisted');
+    assert.equal(launches.length, before, 'model setting is not an inference');
+    assert.equal(await agents.sendToAgent(id, 'next'), 'delivered');
+    await idle(id);
+    assert.equal(launches.length, before + 1);
+    assertAnonymous(launches.at(-1)!, other);
+    assert.notEqual(launches.at(-1)!.XDG_DATA_HOME, first.XDG_DATA_HOME);
+  } finally { end(id); }
+});
+
+test('a model change during an anonymous turn is deferred and the following turn restarts', { skip: !linux }, async () => {
+  const id = await agents.spawnAgent('fl.free', 'first-slow');
+  try {
+    assert.equal(agents.missionTurnActive(id), true);
+    const before = launches.length;
+    const next = 'opencode/next-free';
+    const outcome = await agents.setMissionModel(id, next);
+    assert.equal(outcome?.status, 'persisted');
+    await idle(id);
+    assert.equal(launches.length, before);
+    assert.equal(await agents.sendToAgent(id, 'next'), 'delivered');
+    await idle(id);
+    assert.equal(launches.length, before + 1);
+    assertAnonymous(launches.at(-1)!, next);
+  } finally { end(id); }
+});
+
 test('one-shot with no mission: a free model asked of a paid agent runs anonymous; a free agent never pays', { skip: !linux }, async () => {
   const before = launches.length;
   await oneShotPrompt('fl.paid', { backend: 'opencode', model: FREE, ...base }, 'summarise', 'system');
@@ -130,6 +176,30 @@ test('one-shot with no mission: a free model asked of a paid agent runs anonymou
     await assert.rejects(oneShotPrompt('fl.free', { ...cfg, ...base }, 'summarise', 'system'), /free-only/);
   }
   assert.equal(launches.length, before + 1);
+});
+
+test('an unavailable imposed ACP model never sends the mission or one-shot prompt', { skip: !linux }, async () => {
+  const missing = 'opencode/missing-model';
+  const id = await agents.spawnAgent('fl.free', 'must never reach provider', undefined, { modelOverride: missing });
+  try {
+    await idle(id);
+    await until(() => dbApi.getMission(id)?.status !== 'running');
+    const ev = db.prepare('SELECT type,payload FROM events WHERE mission_id=? ORDER BY id').all(id) as { type: string; payload: string }[];
+    assert.equal(ev.some((e) => e.type === 'assistant' || e.type === 'assistant_delta'), false);
+    assert.ok(ev.some((e) => e.type === 'result' && /pinned model.*not applied/.test(e.payload)), 'explicit route failure result');
+    const before = launches.length;
+    await assert.rejects(oneShotPrompt('fl.free', { backend: 'opencode', model: missing, ...base }, 'must never be sent', 'system'), /pinned model.*not applied/);
+    assert.equal(launches.length, before + 1, 'no fallback process started');
+  } finally { end(id); }
+});
+
+test('a free one-shot home remains until a SIGTERM-resistant provider actually exits', { skip: !linux }, async () => {
+  const before = launches.length;
+  await oneShotPrompt('fl.free', { backend: 'opencode', model: 'opencode/free-linger', ...base }, 'fixture', 'system');
+  assert.equal(launches.length, before + 1);
+  const home = launches.at(-1)!.XDG_DATA_HOME!;
+  assert.ok(existsSync(home), 'do not remove an active process route home in the caller finally');
+  await until(() => !existsSync(home));
 });
 
 test('strict off: an unqualified opencode release starts nothing, mission or one-shot', { skip: !linux }, async () => {

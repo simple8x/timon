@@ -250,6 +250,10 @@ export type BuildSpawnOpts = {
    *  dialect that escapes a leading `/` by default lets this one through.
    *  Absent = an ordinary turn. */
   agentCommand?: boolean;
+  /** Internal session-open witness: the daemon has imposed an anonymous
+   * free route on this process. The ACP driver must confirm the exact model
+   * before the first prompt; ordinary ACP sessions keep their old behaviour. */
+  requirePinnedModel?: boolean;
   /** This launch is one of the daemon's own one-shot prompts (summary,
    *  compaction, title, memory pass: `summary.ts`), whose input may carry text
    *  a third party wrote. A provider whose agent arbitrates its own tool uses

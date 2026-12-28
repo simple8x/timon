@@ -465,6 +465,9 @@ export async function oneShotPrompt(
     // handed to claude, a setting typed by hand) failed every memory capture
     // of a tester with HTTP 404 (21/10/2026). One more try on the provider's
     // own default: the job is a summary, the exact model is not the point.
+    // An anonymous free-only request is bound to a specific provider model.
+    // Do not retry with the catalogue default (it may be stale or different).
+    if (requestScope.inheritedFreeOnly) throw err;
     const fallback = unknownModelFallback(target.backend.name, target.model, (err as Error).message);
     if (!fallback.retry) throw err;
     console.warn(`[summary] ${agentName}: ${target.backend.name} does not know model ${target.model}; retrying with ${fallback.model ?? 'its default model'}`);
@@ -583,7 +586,7 @@ async function runOneShot(
   // waited for one until the timeout (TIM-0129). Its own driver runs the one-shot instead.
   if (backend.openSession) {
     return runSessionOneShot({
-      backend, spawnOpts, spec, release, timeoutMs,
+      backend, spawnOpts: freeOnly ? { ...spawnOpts, requirePinnedModel: true } : spawnOpts, spec, release, timeoutMs,
       env,
       openTimeoutMs: settingNum('TIMON_SESSION_ONE_SHOT_OPEN_MS'),
     });

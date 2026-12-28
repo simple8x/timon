@@ -213,7 +213,10 @@ export async function runSessionOneShot(args: SessionOneShotArgs): Promise<strin
     turnLimit?.cancel();
     try { driver?.close(); } catch { /* the pipes are going anyway */ }
     stop(proc, exited);
-    args.release();
+    // The anonymous home must outlive a process that ignores SIGTERM. Its
+    // registered `close` callback above releases it after the process and
+    // streams actually close. Never delete a live route's files early.
+    if (!spawnOpts.requirePinnedModel) args.release();
   }
 }
 

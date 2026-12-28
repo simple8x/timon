@@ -480,6 +480,55 @@ test('a model id the agent does not know is refused through the config option to
   assert.match(String(notice!.model_reason), /invalid option model=zzz/);
 });
 
+test('an imposed model must be acknowledged before any prompt: vanished model is refused', async () => {
+  const { driver, events } = launch({ model: 'zzz', requirePinnedModel: true, env: { FAKE_ACP_NO_SET_MODEL: '1' } });
+  await assert.rejects(() => driver.start(), /pinned model.*zzz.*not applied/);
+  assert.equal(driver.info, null);
+  assert.equal(events.some((e) => e.type === 'system'), false);
+  await assert.rejects(() => driver.prompt('hello'), /not started|closed/);
+});
+
+test('an imposed model requires the actual selected value, not just RPC success', async () => {
+  for (const ack of ['1', 'empty', 'other']) {
+    const { driver } = launch({ model: 'b', requirePinnedModel: true, env: { FAKE_ACP_NO_SET_MODEL: '1', FAKE_ACP_MODEL_FALSE_ACK: ack } });
+    await assert.rejects(() => driver.start(), /pinned model.*b.*not confirmed/);
+    await assert.rejects(() => driver.prompt('hello'), /not started|closed/);
+  }
+  const missing = launch({ model: 'b', requirePinnedModel: true, env: { FAKE_ACP_NO_MODEL_ANNOUNCE: '1' } });
+  await assert.rejects(() => missing.driver.start(), /pinned model.*b.*no model config option/);
+  await assert.rejects(() => missing.driver.prompt('hello'), /not started|closed/);
+});
+
+test('an imposed model must be explicit and cannot be hot-switched', async () => {
+  const absent = launch({ model: null, requirePinnedModel: true });
+  await assert.rejects(() => absent.driver.start(), /pinned model.*explicit/);
+  const { driver, events } = launch({ model: 'b', requirePinnedModel: true, env: { FAKE_ACP_NO_SET_MODEL: '1' } });
+  await driver.start();
+  assert.equal(initPayload(events).model, 'b');
+  assert.equal(await driver.setModel('a'), false);
+  await driver.prompt('model');
+  assert.equal(said(events), 'model:b');
+});
+
+test('an imposed model drift reported mid-turn cannot produce a success or a later prompt', async () => {
+  const { driver, events } = launch({ model: 'a', requirePinnedModel: true, cancelGraceMs: 100 });
+  await driver.start();
+  events.length = 0;
+  await driver.prompt('model-drift');
+  assert.equal(result(events).is_error, true);
+  assert.match(String(result(events).error), /pinned model.*changed/);
+  await assert.rejects(() => driver.prompt('hello'), /pinned model.*changed/);
+});
+
+test('a silent pinned free turn reports timeout, never an invented quota or success', async () => {
+  const { driver, events } = launch({ model: 'a', requirePinnedModel: true, turnIdleTimeoutMs: 60, cancelGraceMs: 60 });
+  await driver.start();
+  events.length = 0;
+  await assert.rejects(driver.prompt('hang'), /produced nothing for too long/);
+  assert.equal(events.filter((e) => e.type === 'result').length, 0, 'runner must own the single failure result and process termination');
+  await assert.rejects(driver.prompt('hello'), /closed|did not stop/);
+});
+
 test('a refused thinking level is said in the thread', async () => {
   const { driver, events } = launch({ model: 'b', reasoningEffort: 'high' });
   await driver.start();

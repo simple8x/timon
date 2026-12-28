@@ -40,6 +40,10 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
  *  under the runner's own hung-turn reaper (45 min), which would otherwise be
  *  the one to kill the mission with no `result` written. */
 const DEFAULT_TURN_IDLE_MS = 30 * 60_000;
+/** Free-provider requests may silently retry quota failures without an ACP reply.
+ * Bound silence for an imposed route, rather than allowing 30 minutes of no
+ * progress. Not evidence of quota exhaustion: the reason remains a timeout. */
+export const PINNED_FREE_TURN_IDLE_MS = 120_000;
 const DEFAULT_CANCEL_GRACE_MS = 10_000;
 /** `authenticate` after an `auth_required`: a method that reuses a stored sign-in answers at once; one that waits on a human is not ours to wait for. */
 const AUTHENTICATE_TIMEOUT_MS = 30_000;
@@ -57,6 +61,8 @@ export type AcpDriverOptions = {
   systemPrompt: string;
   /** Model to select after the session opens, or null for the agent's default. */
   model: string | null;
+  /** The daemon imposed the anonymous route. Refuse a missing, refused or unconfirmed model. */
+  requirePinnedModel?: boolean;
   /** Thinking level to select once the model is, or null/absent for the
    *  model's own default. */
   reasoningEffort?: string | null;
@@ -391,6 +397,7 @@ export class AcpSessionDriver implements SessionDriver {
   private turn: Turn | null = null;
   private pendingPermissions = 0;
   private stuck = false;
+  private pinnedModelViolation: string | null = null;
   private closed = false;
 
   constructor(opts: AcpDriverOptions) {
@@ -460,6 +467,7 @@ export class AcpSessionDriver implements SessionDriver {
       this.reportModes(asked, selected?.applied ?? asked.length === 0);
       const model = await this.applyModel(sessionId);
       const effort = await this.applyEffort(sessionId);
+      this.assertPinnedModel();
 
       this.sessionInfo = { sessionId, capabilities, resumed };
       this.systemSent = resumed;
@@ -550,6 +558,24 @@ export class AcpSessionDriver implements SessionDriver {
   private async applyModel(sessionId: string): Promise<{ requested: string | null; active: string | null; refused: string | null }> {
     const want = this.opts.model?.trim() || null;
     const before = currentModel(this.options);
+    if (this.opts.requirePinnedModel) {
+      if (!want) throw new AcpTransportError('protocol', 'pinned model requires an explicit model id');
+      if (before === want) return { requested: want, active: before, refused: null };
+      // The qualified OpenCode release reports its model in a config option.
+      // Unlike an ordinary session, a bare set_model ACK or a stale option is
+      // not proof of the model the bound route must actually use.
+      const id = modelConfigId(this.options);
+      if (!id) throw new AcpTransportError('protocol', `pinned model ${want} not confirmed: no model config option`);
+      let reply: AcpRecord;
+      try { reply = await this.transport.setConfigOption(sessionId, id, want); }
+      catch (err) {
+        if (!(err instanceof AcpRpcError)) throw err;
+        throw new AcpTransportError('protocol', `pinned model ${want} not applied: ${clip(err.message)}`);
+      }
+      if (currentModel(reply) !== want) throw new AcpTransportError('protocol', `pinned model ${want} not confirmed by agent`);
+      this.keepOptions(reply);
+      return { requested: want, active: want, refused: null };
+    }
     if (!want || before === want) return { requested: want, active: before, refused: null };
     const refused = await this.selectModel(sessionId, want);
     if (refused === null) {
@@ -664,6 +690,17 @@ export class AcpSessionDriver implements SessionDriver {
     }
   }
 
+  /** A mode or effort switch may return a new option list. Check the model
+   * again immediately before sending the prompt; do not silently fall back. */
+  private assertPinnedModel(): void {
+    if (!this.opts.requirePinnedModel) return;
+    if (this.pinnedModelViolation) throw new AcpTransportError('protocol', this.pinnedModelViolation);
+    const want = this.opts.model?.trim();
+    if (!want || currentModel(this.options) !== want) {
+      throw new AcpTransportError('protocol', `pinned model ${want ?? '(missing)'} not confirmed before prompt`);
+    }
+  }
+
   /* ── Turns ───────────────────────────────────────────────────────────── */
 
   async prompt(text: string, images?: ImageAttachment[]): Promise<TurnOutcome> {
@@ -703,6 +740,7 @@ export class AcpSessionDriver implements SessionDriver {
         return { stopReason: 'cancelled' };
       }
     }
+    this.assertPinnedModel();
     const blocks = this.buildPrompt(text, images);
     this.mapper.beginTurn();
     let force!: () => void;
@@ -718,6 +756,12 @@ export class AcpSessionDriver implements SessionDriver {
       const won = await Promise.race([reply, forced]);
       if (won === 'forced') {
         this.stuck = true;
+        // A silent free provider that ignores cancellation must not retain a
+        // live but unusable process. The mission runner owns termination and
+        // writes the single failure result; the one-shot owns its own cleanup.
+        if (this.opts.requirePinnedModel && (turn.timedOut || this.pinnedModelViolation)) {
+          throw new AcpTransportError('protocol', this.pinnedModelViolation ?? this.timeoutMessage());
+        }
         this.emit(this.mapper.finishTurn({
           stopReason: 'cancelled',
           ...(turn.timedOut ? { error: this.timeoutMessage() } : {}),
@@ -725,13 +769,17 @@ export class AcpSessionDriver implements SessionDriver {
         return { stopReason: 'cancelled' };
       }
       this.emit(this.mapper.finishTurn({
-        stopReason: won.stopReason,
+        stopReason: this.pinnedModelViolation ? 'error' : won.stopReason,
         usage: won.usage,
-        ...(turn.timedOut ? { error: this.timeoutMessage() } : {}),
+        ...(this.pinnedModelViolation ? { error: this.pinnedModelViolation } : (turn.timedOut ? { error: this.timeoutMessage() } : {})),
       }));
-      return { stopReason: won.stopReason };
+      return { stopReason: this.pinnedModelViolation ? 'error' : won.stopReason };
     } catch (err) {
-      const message = describe(err);
+      const message = this.pinnedModelViolation ?? describe(err);
+      if (this.opts.requirePinnedModel && this.stuck && (turn.timedOut || this.pinnedModelViolation) && !this.closed) {
+        this.close();
+        throw new Error(message);
+      }
       if (this.closed) {
         // The runner let go of the session on purpose (a stop, a closed task):
         // the turn was cut, it did not fail. The rejection stays, per the
@@ -806,7 +854,7 @@ export class AcpSessionDriver implements SessionDriver {
     const turn = this.turn;
     if (!turn) return;
     if (turn.idleTimer) { clearTimeout(turn.idleTimer); turn.idleTimer = null; }
-    const limit = this.opts.turnIdleTimeoutMs ?? DEFAULT_TURN_IDLE_MS;
+    const limit = this.opts.turnIdleTimeoutMs ?? (this.opts.requirePinnedModel ? PINNED_FREE_TURN_IDLE_MS : DEFAULT_TURN_IDLE_MS);
     if (limit <= 0 || this.pendingPermissions > 0 || turn.cancelled) return;
     turn.idleTimer = setTimeout(() => {
       turn.timedOut = true;
@@ -817,6 +865,7 @@ export class AcpSessionDriver implements SessionDriver {
 
   async setModel(model: string): Promise<boolean> {
     if (this.turn || this.switchingMode || this.sessionId === null || this.closed) return false;
+    if (this.opts.requirePinnedModel) return model === this.opts.model && currentModel(this.options) === model;
     try {
       return (await this.selectModel(this.sessionId, model)) === null;
     } catch {
@@ -831,12 +880,23 @@ export class AcpSessionDriver implements SessionDriver {
     if (this.replaying) return;
     const sid = acpUpdateSessionId(params);
     if (sid && this.sessionId && sid !== this.sessionId) return;
+    // Initial/replayed model announcements are resolved by the handshake.
+    // Once it is complete, an explicit different model is a route violation:
+    // stop the active turn, reject later prompts, never certify its result.
+    const update = asRecord(params.update);
+    if (this.opts.requirePinnedModel && this.sessionInfo && update?.sessionUpdate === 'config_option_update') {
+      const actual = currentModel(update);
+      if (actual && actual !== this.opts.model && !this.pinnedModelViolation) {
+        this.pinnedModelViolation = `pinned model ${this.opts.model} changed to ${clip(actual)}: anonymous route stopped`;
+        if (this.turn && !this.turn.cancelled) this.stop(this.turn);
+      }
+    }
     this.armIdle();
     this.emit(this.mapper.update(params));
   }
 
   private async onPermission(req: AcpPermissionRequest, signal: AbortSignal): Promise<AcpPermissionResponse> {
-    if (this.sessionId !== null && req.sessionId !== this.sessionId) return { outcome: 'cancelled' };
+    if (this.pinnedModelViolation || (this.sessionId !== null && req.sessionId !== this.sessionId)) return { outcome: 'cancelled' };
     this.pendingPermissions += 1;
     this.armIdle();
     try {

@@ -66,6 +66,13 @@ test('an ordinary error does not pass itself off as a quota', () => {
   assert.equal(rateLimitFromEvent('result', { is_error: false, errors: [QUOTA_MSG] }), null);
 });
 
+test('a confirmed anonymous OpenCode quota error is not confused with ACP silence', () => {
+  const hit = rateLimitFromEvent('result', { is_error: true, error: 'AI_APICallError: Free usage limit reached. Free models work in OpenCode' });
+  assert.equal(hit?.kind, 'rate_limit');
+  assert.equal(hit?.resetsAt, null, 'the provider gave no verified reopening time');
+  assert.equal(rateLimitFromEvent('result', { is_error: true, error: 'the agent produced nothing for too long: the turn was stopped' }), null);
+});
+
 test('the usual wordings of the three CLIs are covered', () => {
   for (const msg of [
     'You’ve reached your free Grok Build usage limit for now',

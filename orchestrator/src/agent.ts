@@ -503,6 +503,8 @@ export type RunningAgent = {
   switching?: boolean;
   /** The process was started on an imposed free route (free-only-policy.ts). */
   freeRoute?: boolean;
+  /** Exact model of this free route launch, not the mutable next-turn choice. */
+  freeRouteModel?: string;
   /** A steer stopped the running turn to open the next one with its
    *  instruction (`steerMission`). The `result` that closes the stopped turn
    *  publishes `turn_complete` with `outcome: 'cancelled'` and clears it: the
@@ -532,6 +534,7 @@ export type RunningAgent = {
  *  resolves it. Read where a rate limit or a cooldown must know WHICH quota
  *  group the turn belongs to; null when nothing can be read (config gone). */
 function modelOfAgent(agent: RunningAgent): string | null {
+  if (agent.freeRoute) return agent.freeRouteModel ?? null;
   const mission = dbApi.getMission(agent.missionId);
   if (!mission) return null;
   try {
@@ -3307,6 +3310,7 @@ async function spawnTurn(args: {
     permissionMode: cfg.permission_mode,
     fence: launched?.fence ?? null,
     freeRoute: launched?.freeRoute === true,
+    ...(launched?.freeRoute && spawnOpts.cfg.model ? { freeRouteModel: spawnOpts.cfg.model } : {}),
     uploadScope: launched?.uploadScope ?? null,
     writeScope: {
       cwd: cfg.cwd ?? null,
@@ -3385,7 +3389,7 @@ async function spawnTurn(args: {
     const token = launched.missionToken;
     agent.session = openMissionSession(agent, (host) => openProcessSession(definition, {
       io: { stdin: launched.proc.stdin, stdout: launched.proc.stdout },
-      spawn: spawnOpts,
+      spawn: launched.freeRoute ? { ...spawnOpts, requirePinnedModel: true } : spawnOpts,
       host,
       initialStdin: launched.spec.initialStdin,
       onActivity: () => { agent.lastOutputAt = Date.now(); },
@@ -4436,7 +4440,7 @@ export async function setMissionModel(
     return { status: 'next_turn', model, previousModel, reason };
   }
 
-  if (freeOnly && !live.freeRoute) {
+  if (freeOnly && freeRouteStale(live)) {
     live.pendingModel = undefined;
     const reason = 'free-only: the process restarts on its free route before the next message';
     logModelSwitch(missionId, {
@@ -8595,9 +8599,18 @@ function requireFreeRoute(scope: InferenceScope, route: Route, what: string): bo
   return requireFreeOnlyRoute(scope, route.backend ? strictRouteBinding(route.backend)?.family ?? null : null, route, what);
 }
 
-/** A live process that may no longer serve its mission: free-only, and not started on a free route. */
+/** A free-only process may serve only the route it was launched under. A
+ * different explicit model needs a fresh anonymous home and launch proof,
+ * not a hot switch or another message on the stale process. */
 function freeRouteStale(live: RunningAgent): boolean {
-  return !live.freeRoute && freeOnlyFor({ agentName: live.agentName, missionId: live.missionId });
+  if (!freeOnlyFor({ agentName: live.agentName, missionId: live.missionId })) return false;
+  if (!live.freeRoute || !live.freeRouteModel) return true;
+  try {
+    const row = dbApi.getMission(live.missionId);
+    if (!row) return true;
+    const route = effectiveRoute(agentRouteOf(live.agentName), row);
+    return route.backend !== live.backend.name || route.model !== live.freeRouteModel;
+  } catch { return true; }
 }
 
 /** What a free-only process receives: the system whitelist and Timon's own identity, nothing that could bill. */

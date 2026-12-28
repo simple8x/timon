@@ -130,6 +130,11 @@ async function prompt(id, sessionId, text) {
       chunk(sessionId, o?.outcome === 'selected' ? `selected:${o.optionId}` : `outcome:${o?.outcome}`);
       return out({ id, result: { stopReason: 'end_turn' } });
     }
+    case 'model-drift':
+      currentModel = currentModel === 'a' ? 'b' : 'a';
+      update(sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptions() });
+      chunk(sessionId, 'untrusted success');
+      return out({ id, result: { stopReason: 'end_turn', usage: USAGE } });
     case 'hello':
       chunk(sessionId, 'Hel');
       chunk(sessionId, 'lo');
@@ -345,7 +350,7 @@ rl.on('line', (line) => {
         id: msg.id,
         result: {
           sessionId: 'sess-1',
-          configOptions: configOptions(),
+          ...(process.env.FAKE_ACP_NO_MODEL_ANNOUNCE === '1' ? {} : { configOptions: configOptions() }),
           ...modeFields(),
           seenMcp: p.mcpServers ?? null,
           seenCwd: p.cwd ?? null,
@@ -378,6 +383,12 @@ rl.on('line', (line) => {
     case 'session/set_config_option':
       if (process.env.FAKE_ACP_NO_CONFIG === '1') return out({ id: msg.id, error: { code: -32601, message: 'Method not found: session/set_config_option' } });
       if (p.configId === 'model' && (p.value === 'a' || p.value === 'b')) {
+        if (process.env.FAKE_ACP_MODEL_FALSE_ACK === 'empty') return out({ id: msg.id, result: {} });
+        if (process.env.FAKE_ACP_MODEL_FALSE_ACK === 'other') {
+          currentModel = 'c';
+          return out({ id: msg.id, result: { configOptions: configOptions() } });
+        }
+        if (process.env.FAKE_ACP_MODEL_FALSE_ACK === '1') return out({ id: msg.id, result: { configOptions: configOptions() } });
         lastModel = p.value;
         currentModel = p.value;
         return out({ id: msg.id, result: { configOptions: configOptions() } });
