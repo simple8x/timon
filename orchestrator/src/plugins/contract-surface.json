@@ -2492,6 +2492,7 @@
         "timonMcp?": "boolean | undefined",
         "readOnlyTools?": "boolean | undefined",
         "agentCommand?": "boolean | undefined",
+        "requirePinnedModel?": "boolean | undefined",
         "oneShot?": "boolean | undefined",
         "userContext?": "boolean | undefined",
         "minimalContext?": "boolean | undefined",
