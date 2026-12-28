@@ -36,6 +36,8 @@ export type AcpDriverOptions = {
     systemPrompt: string;
     /** Model to select after the session opens, or null for the agent's default. */
     model: string | null;
+    /** The daemon imposed the anonymous route. Refuse a missing, refused or unconfirmed model. */
+    requirePinnedModel?: boolean;
     /** Thinking level to select once the model is, or null/absent for the
      *  model's own default. */
     reasoningEffort?: string | null;

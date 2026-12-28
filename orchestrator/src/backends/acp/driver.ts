@@ -43,7 +43,7 @@ const DEFAULT_TURN_IDLE_MS = 30 * 60_000;
 /** Free-provider requests may silently retry quota failures without an ACP reply.
  * Bound silence for an imposed route, rather than allowing 30 minutes of no
  * progress. Not evidence of quota exhaustion: the reason remains a timeout. */
-export const PINNED_FREE_TURN_IDLE_MS = 120_000;
+const PINNED_FREE_TURN_IDLE_MS = 120_000;
 const DEFAULT_CANCEL_GRACE_MS = 10_000;
 /** `authenticate` after an `auth_required`: a method that reuses a stored sign-in answers at once; one that waits on a human is not ours to wait for. */
 const AUTHENTICATE_TIMEOUT_MS = 30_000;
