@@ -1,4 +1,4 @@
-import { AIOS_FENCED_MISSION_SQL } from './aios-public-fence.js';
+import { AIOS_FENCED_MISSION_SQL } from './aios-protected-mission.js';
 import { importLegacyFreeOnlyMarks } from './free-only-legacy.js';
 import { migrateTodoOutcomeColumns } from './todo-outcome-migration.js';
 import { backfillWakeParentsOnce } from './wake-parent-backfill.js';

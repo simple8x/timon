@@ -1,3 +1,4 @@
+import "./test-home.js";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bindAiosBackendLaunch, parseAiosFenceProfile } from './aios-public-fence.js';

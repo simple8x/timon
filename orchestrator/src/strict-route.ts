@@ -45,6 +45,15 @@ export const OPENCODE_ROUTE = Object.freeze({
   homeDotAllowed: Object.freeze(['bin']),
 });
 
+/** Owner-reviewed AIOS proposal route. This is a narrower security policy,
+ * not a provider declaration or a model fallback. Keep the name in the
+ * existing independently audited route registry, not in orchestration core. */
+export const AIOS_PUBLIC_WRITER_ROUTE = Object.freeze({
+  backend: OPENCODE_ROUTE.provider,
+  family: OPENCODE_ROUTE.family,
+  model: 'opencode/deepseek-v4.1-flash-free',
+});
+
 /** Every `OPENCODE_*` variable the process receives, exactly; any other is removed.
  * Sources (opencode 1.19.5): config/config.ts, auth/index.ts, effect/runtime-flags.ts. */
 const OPENCODE_FIXED_FLAGS = Object.freeze({
