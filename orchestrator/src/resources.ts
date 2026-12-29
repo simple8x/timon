@@ -1124,6 +1124,7 @@ export function wrapMissionLaunch(
   args: string[],
   missionId: string,
   target?: MissionLaunchTarget,
+  beforeScope?: (inner: MissionLaunch) => {cmd: string; args: string[]},
 ): MissionLaunch {
   const unit = missionScopeUnit(missionId);
   const fenced: MissionLaunch = target?.timonHome
@@ -1132,8 +1133,13 @@ export function wrapMissionLaunch(
       ...(target.interpreter ? { interpreter: target.interpreter } : {}),
     })
     : { ...throughInterpreter(cmd, args, target?.interpreter), fence: null };
-  if (!guardEnabled() || !hasSystemd() || wrapUsable === false) return fenced;
-  return { ...getHost().confine(fenced.cmd, fenced.args, unit, target), fence: fenced.fence };
+  // A protected receiver shim must run INSIDE the outer resource scope;
+  // putting it before systemd-run would release its locks too early.
+  let inner: MissionLaunch;
+  try { inner = beforeScope ? {...beforeScope(fenced), fence: fenced.fence} : fenced; }
+  catch (error) { releaseFencePolicy(fenced.fence); throw error; }
+  if (!guardEnabled() || !hasSystemd() || wrapUsable === false) return inner;
+  return { ...getHost().confine(inner.cmd, inner.args, unit, target), fence: inner.fence };
 }
 
 /** Whether a mission CLI runs in a systemd scope, whose cgroup takes every descendant with it:

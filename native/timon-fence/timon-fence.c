@@ -76,6 +76,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -86,6 +87,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 #include <linux/audit.h>
 #include <linux/capability.h>
 #include <linux/filter.h>
@@ -759,6 +761,49 @@ static int probe(void) {
   return seccomp && (abi >= 2 || userns > 0) ? 0 : EXIT_UNAVAILABLE;
 }
 
+/* Protected AIOS proposals receive two locked open descriptions from the
+   trusted receiver shim. Keep them until the final provider exec, never
+   inherit them (or their control metadata) into that provider. */
+static int aios_fd(const char *name, struct stat *st) {
+  const char *raw = getenv(name);
+  if (!raw || !*raw) return -1;
+  char *end = NULL;
+  errno = 0;
+  long n = strtol(raw, &end, 10);
+  if (errno || *end || n <= 2 || n > INT_MAX) return -1;
+  int fd = (int)n;
+  int flags = fcntl(fd, F_GETFD);
+  if (flags < 0 || (flags & FD_CLOEXEC) || fstat(fd, st) ||
+      !S_ISREG(st->st_mode) || (st->st_mode & 07777) != 0600 ||
+      st->st_nlink != 1 || st->st_uid == 0 || st->st_uid == getuid()) return -1;
+  if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC)) return -1;
+  return fd;
+}
+static int aios_local_deadline(time_t *deadline) {
+  const char *agent = getenv("TIMON_AGENT");
+  const char *raw = getenv("TIMON_AIOS_LOCAL_DEADLINE");
+  int protected = agent && !strncasecmp(agent, "aios-fenced-", 12);
+  if (!protected) {
+    if (raw || getenv("TIMON_AIOS_LOCAL_FD1") || getenv("TIMON_AIOS_LOCAL_FD2")) return -1;
+    *deadline = 0; return 0;
+  }
+  if (!raw || !*raw) return -1;
+  char *end = NULL;
+  errno = 0;
+  long long due = strtoll(raw, &end, 10);
+  time_t now = time(NULL);
+  if (errno || *end || due <= 0 || (time_t)due != due || now < 0 || now >= (time_t)due) return -1;
+  struct stat a,b;
+  int first = aios_fd("TIMON_AIOS_LOCAL_FD1", &a);
+  int second = aios_fd("TIMON_AIOS_LOCAL_FD2", &b);
+  if (first < 0 || second < 0 || first == second || a.st_uid == b.st_uid ||
+      (a.st_dev == b.st_dev && a.st_ino == b.st_ino)) return -1;
+  if (unsetenv("TIMON_AIOS_LOCAL_FD1") || unsetenv("TIMON_AIOS_LOCAL_FD2") ||
+      unsetenv("TIMON_AIOS_LOCAL_DEADLINE")) return -1;
+  *deadline = (time_t)due;
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--probe")) return probe();
   if (argc == 2 && !strcmp(argv[1], "--probe-namespaces")) {
@@ -767,13 +812,34 @@ int main(int argc, char **argv) {
     return userns ? 0 : EXIT_UNAVAILABLE;
   }
   if (argc == 2 && !strcmp(argv[1], "--version")) { printf("timon-fence %s\n", FENCE_VERSION); return 0; }
+  if (argc == 2 && !strcmp(argv[1], "--aios-local-fence-version")) { puts("aios-local-fence/1"); return 0; }
   if (argc < 5 || strcmp(argv[1], "--policy") || strcmp(argv[3], "--")) return usage();
   const char *policy_path = argv[2];
   char **command = argv + 4;
+  time_t aios_deadline;
+  if (aios_local_deadline(&aios_deadline) || (aios_deadline && command[0][0] != '/')) {
+    fail("AIOS local launch admission absent or invalid"); return EXIT_POLICY;
+  }
 
+  int policy_fd = -1;
+  if (aios_deadline) {
+    const char *prefix = "/proc/self/fd/";
+    if (strncmp(policy_path, prefix, strlen(prefix))) { fail("AIOS policy is not a sealed descriptor"); return EXIT_POLICY; }
+    char *end = NULL;
+    errno = 0;
+    long n = strtol(policy_path + strlen(prefix), &end, 10);
+    if (errno || *end || n <= 2 || n > INT_MAX) return EXIT_POLICY;
+    policy_fd = (int)n;
+    int flags = fcntl(policy_fd, F_GETFD);
+    int seals = fcntl(policy_fd, F_GET_SEALS);
+    int required = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+    if (flags < 0 || seals < 0 || (seals & required) != required || fcntl(policy_fd, F_SETFD, flags | FD_CLOEXEC))
+      { fail("AIOS policy descriptor is mutable"); return EXIT_POLICY; }
+  }
   int code = 0;
   size_t size = 0;
   char *policy = read_policy(policy_path, &size, &code);
+  if (policy_fd >= 0) close(policy_fd);
   if (!policy) return code;
   size_t pos = 0;
   const char *header = next_field(policy, size, &pos);
@@ -808,10 +874,12 @@ int main(int argc, char **argv) {
   }
   /* Landlock refuses what it does not grant: a "hide" there means a policy
      written for the other mechanism. */
+  if (aios_deadline && !deny_unix) { fail("AIOS protected launch requires Unix socket denial"); return EXIT_POLICY; }
   if (hides && !namespaces) { fail("hide is a namespace directive"); return EXIT_POLICY; }
   if (deny_unix && !seccomp_available()) { fail("seccomp filters are unavailable: Unix sockets cannot be denied"); return EXIT_UNAVAILABLE; }
 
   if (namespaces) {
+    if (aios_deadline) { fail("AIOS protected launch requires native Landlock"); return EXIT_POLICY; }
     struct ns_op *ops = calloc(paths + 1, sizeof *ops);
     if (!ops) { fail("out of memory"); return EXIT_OSERR; }
     size_t count = 0;
@@ -871,7 +939,13 @@ int main(int argc, char **argv) {
     return unavailable ? EXIT_UNAVAILABLE : EXIT_OSERR;
   }
 
-  execvp(command[0], command);
+  if (aios_deadline) {
+    time_t now = time(NULL);
+    if (now < 0 || now >= aios_deadline) { fail("AIOS local launch admission expired"); return EXIT_POLICY; }
+    execv(command[0], command); /* exact command, no PATH or shell fallback */
+  } else {
+    execvp(command[0], command);
+  }
   fprintf(stderr, "timon-fence: cannot execute %s: %s\n", command[0], strerror(errno));
   return EXIT_EXEC;
 }

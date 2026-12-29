@@ -36,6 +36,9 @@ jobs:
         run: npm ci --include=dev --ignore-scripts
       - run: npm audit
       - run: npm run build
+      - name: Native AIOS final-exec descriptor gate (disposable runner)
+        working-directory: .
+        run: sudo python3 native/timon-fence/test-aios-local.py
       - name: Strict, legacy and real authenticated effect tests
         run: >-
           npm test -- src/mcp-strict-effects.test.ts src/mcp-toolset.test.ts
@@ -44,7 +47,7 @@ jobs:
           src/plugins-bundled/missions/mcp-toolset-route.test.ts
           src/backends/provider-mcp.test.ts src/remote-mcp/routes.test.ts
           src/official-providers/pi-bridge.test.ts
-          src/strict-host-preflight.test.ts src/environment-role.test.ts src/strict-route.test.ts src/strict-route-probes.test.ts src/free-only-policy.test.ts src/free-only-dispatcher.test.ts src/backends/binary-identity.test.ts
+          src/strict-host-preflight.test.ts src/environment-role.test.ts src/aios-public-fence.test.ts src/strict-route.test.ts src/strict-route-probes.test.ts src/free-only-policy.test.ts src/free-only-dispatcher.test.ts src/backends/binary-identity.test.ts
           src/official-providers/opencode-config.test.ts src/plugins/provider-acp.test.ts
           src/plugins-bundled/http/routes.test.ts
   linux-daemon:

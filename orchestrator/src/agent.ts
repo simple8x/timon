@@ -1,3 +1,4 @@
+import { bindAiosBackendLaunch, requireAiosMissionBinding, finalizeAiosBackendLaunch } from './aios-public-fence.js';
 import { localLlmLevers, withLocalLlmLevers } from './local-llm.js';
 import { daemonMessage } from './daemon-message.js';
 import type { DispatchHold } from './dispatch-wait.js';
@@ -2679,6 +2680,9 @@ async function spawnMissionProcess(
   confinement: { confined: boolean; remote: RemoteOrigin | null },
   readOnlyCommands?: Exclude<ReadOnlyMission, true>,
 ): Promise<MissionLaunch> {
+  const fencedMission = db.prepare('SELECT agent_name FROM aios_fenced_missions WHERE id=?')
+    .get(missionId) as {agent_name:string} | undefined;
+  requireAiosMissionBinding(agentName,fencedMission?.agent_name);
   const untrusted = trust === 'third-party';
   const source = dbApi.getMission(missionId)?.source_meta;
   const readOnly = isReadOnlySource(source);
@@ -2738,6 +2742,9 @@ async function spawnMissionProcess(
   // `spawnTurn` resolved the level the backend really runs, mission override
   // included: an unguarded one gets the fence that keeps only Timon's own files,
   // and a change of level relaunches the CLI, hence its fence.
+  // Decide the exact effective zero-cost route before constructing the
+  // protected inner command; online route/host checks below still precede spawn.
+  const freeOnly = freeOnlyFor({ agentName, missionId, route: { backend: backend.name, model: spawnOpts.cfg.model ?? null } });
   const launch = wrapMissionLaunch(backendBin, spec.args, missionId, {
     cwd: cwd ?? undefined,
     backend: backend.name,
@@ -2759,7 +2766,13 @@ async function spawnMissionProcess(
       toolchain: confinedToolchain({ home: homedir(), programs: [backendBin, interpreter?.file, node] }),
       otherProjects: otherProjectFolders(project),
     } : {}),
-  });
+  }, inner => bindAiosBackendLaunch({
+    agent: agentName, mission: missionId, cwd, backend: backend.name,
+    model: spawnOpts.cfg.model, strict: strictWrite, freeOnly,
+    nativeFence: inner.fence?.state === 'fenced' && inner.fence.mechanism === 'landlock',
+    policyFile: inner.fence?.state === 'fenced' ? inner.fence.policyFile : undefined,
+    platform: host.platform,
+  }, inner));
   if (strictWrite) {
     try { requireStrictFence(launch.fence); }
     catch (error) { releaseFencePolicy(launch.fence); throw error; }
@@ -2771,7 +2784,6 @@ async function spawnMissionProcess(
   // Skip resolution itself: even opening a one-use binding would spend it.
   // Whatever selector picked this backend (fallback, series rule, pool, override), a free-only
   // launch takes a route proven free or none (free-only-policy.ts).
-  const freeOnly = freeOnlyFor({ agentName, missionId, route: { backend: backend.name, model: spawnOpts.cfg.model ?? null } });
   // No vault value, provider variable or daemon variable rides along: none could be shown not to bill.
   const skipSecrets = freeOnly || readOnly || untrusted || inheritEnvEnabled();
   // What the user typed for THIS mission (`secret_request`, no grant) lies over
@@ -2905,9 +2917,14 @@ async function spawnMissionProcess(
       process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ${e.family} provider=${e.provider} endpoint=${e.endpoint} model=${e.model ?? 'default'} credential=${e.credential} cost=${e.cost} tools=${e.toolCalling} policy=${e.policy}\n`);
     } catch (error) { releaseFencePolicy(launch.fence); throw error; }
   }
-  // Nothing awaited between the final pin check and the spawn.
+  // Nothing awaited between the final pin check and the spawn. The
+  // protected shim is inside the resource scope, immediately before native
+  // Landlock admission; ordinary missions keep the original launch.
+  let sealedLaunch: {cmd:string;args:string[]};
+  try { sealedLaunch=finalizeAiosBackendLaunch({agent:agentName,mission:missionId},launch,procEnv); }
+  catch (error) { releaseFencePolicy(launch.fence); throw error; }
   assertSpawnPinned(spec);
-  const proc = host.spawn(launch.cmd, launch.args, {
+  const proc = host.spawn(sealedLaunch.cmd, sealedLaunch.args, {
     cwd: cwd ?? process.cwd(),
     env: procEnv,
     stdio: ['pipe', 'pipe', 'pipe'],

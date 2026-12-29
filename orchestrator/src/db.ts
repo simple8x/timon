@@ -1,3 +1,4 @@
+import { AIOS_FENCED_MISSION_SQL } from './aios-public-fence.js';
 import { importLegacyFreeOnlyMarks } from './free-only-legacy.js';
 import { migrateTodoOutcomeColumns } from './todo-outcome-migration.js';
 import { backfillWakeParentsOnce } from './wake-parent-backfill.js';
@@ -2956,6 +2957,8 @@ if (!taskCols.includes('remote_origin')) db.exec(`ALTER TABLE tasks ADD COLUMN r
 // standby finds it although its owner is the account (`plugin-standby.ts`).
 // Written by the plugin facade alone, at creation. NULL = nothing to say.
 if (!taskCols.includes('source_meta')) db.exec(`ALTER TABLE tasks ADD COLUMN source_meta TEXT`);
+
+db.exec(AIOS_FENCED_MISSION_SQL);
 
 // ── Free-only policy, durable (strict-route R6, free-only-policy.ts) ─────────────────────
 // A task or mission that was EVER asked to run on a free route keeps free_only = 1: set by
