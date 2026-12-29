@@ -25,6 +25,7 @@ import { getBackendAccountFor } from '../../backends/accounts.js';
 import { diagnose, mainAgentAuthEnv } from '../../doctor.js';
 import { refreshStrictPreflight, strictPreflightReport } from '../../strict-host-preflight.js';
 import { fenceCoverage } from '../../fence-coverage.js';
+import { environmentRoleReport } from '../../environment-role.js';
 import { webUiAccess } from '../../web-access.js';
 import { applySetup, isFirstRun, noProviderForSetup, SetupError, type SetupInput } from '../../setup.js';
 import { OnboardingError, parseOnboardingAction, runOnboardingAction } from '../../onboarding.js';
@@ -114,6 +115,12 @@ export function registerRoutes(app: Router): void {
     if (!requireSuperadmin(req, res)) return;
     await refreshStrictPreflight(mainAgentAuthEnv, 'doctor');
     res.json(strictPreflightReport());
+  });
+
+  // B24, bounded read-only diagnostic on the daemon's actual local host.
+  app.get('/api/doctor/environment-role', (req, res) => {
+    if (!requireSuperadmin(req, res)) return;
+    res.json(environmentRoleReport());
   });
 
   app.get('/api/doctor/fence-coverage', async (req, res) => {

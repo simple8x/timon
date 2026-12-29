@@ -297,3 +297,40 @@ test('/api/doctor/strict-preflight is restricted to the operator', async () => {
     if (previous !== undefined) process.env.TIMON_MCP_HARD_ALLOWLIST = previous;
   }
 });
+
+test('/api/doctor/environment-role is operator-only, bounded and never grants authority', async () => {
+  const previous = process.env.TIMON_MCP_HARD_ALLOWLIST;
+  delete process.env.TIMON_MCP_HARD_ALLOWLIST;
+  const app = express();
+  app.use((req, _res, next) => {
+    const role = req.headers['x-test-role'];
+    if (role === 'superadmin' || role === 'member') {
+      req.auth = { kind: 'session', user: null, isSuperadmin: role === 'superadmin' } as unknown as NonNullable<typeof req.auth>;
+    }
+    next();
+  });
+  registerRoutes(app as never);
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((r) => server.once('listening', r));
+  const addr = server.address();
+  if (addr === null || typeof addr === 'string') throw new Error('no address');
+  try {
+    const read = (role: string) => fetch('http://127.0.0.1:' + addr.port + '/api/doctor/environment-role', { headers: { 'x-test-role': role } });
+    assert.equal((await read('anonymous')).status, 401);
+    assert.equal((await read('member')).status, 403);
+    const operator = await read('superadmin');
+    assert.equal(operator.status, 200);
+    const report = await operator.json() as { schema: string; component: string; status: string; authority: string; checks: Record<string, string> };
+    assert.equal(report.schema, 'aios.environment.role.v1');
+    assert.equal(report.component, 'timon');
+    assert.equal(report.status, process.platform === 'linux' || process.platform === 'darwin' || process.platform === 'win32' ? 'FAIL' : 'UNKNOWN');
+    assert.equal(report.authority, 'NONE');
+    assert.equal(report.checks.strict_enabled, 'FAIL');
+    assert.equal(report.checks.unix_socket_denial, 'UNKNOWN');
+    assert.ok(!JSON.stringify(report).includes(HOME));
+    assert.deepEqual(Object.keys(report).sort(), ['authority', 'checks', 'component', 'profile', 'schema', 'status']);
+  } finally {
+    server.close();
+    if (previous !== undefined) process.env.TIMON_MCP_HARD_ALLOWLIST = previous;
+  }
+});
