@@ -54,3 +54,12 @@ test('protected trusted shim rejects loader injection and wrapper drift',async()
    assert.throws(()=>finalizeAiosBackendLaunch(ctx,direct,{...env,[k]:'x'}));
  assert.throws(()=>finalizeAiosBackendLaunch(ctx,{cmd:'systemd-run',args:['--','nice','-n','5','ionice','-c','3','/bin/sh']},env));
 });
+
+test('protected first turn cannot use remote, alternate route, read-only exemption or inherited context',async()=>{
+ const {requireAiosInitialRoute}=await import('./aios-public-fence.js');
+ const first={agent:ctx.agent,marker:ctx.agent,backend:'opencode',model:ctx.model,strict:true,resume:false,remote:false};
+ assert.doesNotThrow(()=>requireAiosInitialRoute(first,'/pinned'));
+ for(const v of [{resume:true},{remote:true},{strict:false},{backend:'claude'},{model:'different'},{agent:'ordinary'}])
+   assert.throws(()=>requireAiosInitialRoute({...first,...v},'/pinned'));
+ assert.throws(()=>requireAiosInitialRoute(first,''));
+});

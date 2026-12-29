@@ -37,6 +37,7 @@ async function request(
   method: 'GET' | 'POST',
   permissions: string[],
   body?: Record<string, unknown>,
+  targetId=target,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   const app = express();
   app.use(express.json());
@@ -49,7 +50,7 @@ async function request(
   await once(server, 'listening');
   const { port } = server.address() as AddressInfo;
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/api/missions/${target}/permission-mode`, {
+    const r = await fetch(`http://127.0.0.1:${port}/api/missions/${targetId}/permission-mode`, {
       method,
       headers: { 'content-type': 'application/json' },
       ...(body ? { body: JSON.stringify(body) } : {}),
@@ -356,4 +357,13 @@ test('MCP: the refusal surfaces as a tool error with its reason, and an alias is
     const read = await callTool(base, 'mission_permission_mode_get', { mission_id: target });
     assert.match(read.result?.content?.[0]?.text ?? '', /"mode":\s*"auto"/);
   });
+});
+
+
+test('AIOS protected mission refuses permission changes without mutating its row',async()=>{
+ const id='protected-mission-mode';
+ dbApi.createMission(id,'aios-fenced-'+'a'.repeat(24),'proposal',undefined,OWNER);
+ const r=await request('POST',PRIVILEGED,{mode:'auto'},id);
+ assert.equal(r.status,409,JSON.stringify(r.json));
+ assert.equal(dbApi.getMission(id)?.permission_mode_override??null,null);
 });

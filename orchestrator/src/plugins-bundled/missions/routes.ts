@@ -10,7 +10,7 @@
  */
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
-import { BackendExhaustedError, ContextTooLargeError, TurnInFlightError, clientTurnState, getTurnState, interruptAgent, isAutonomousMission, isRunning, rewindMissionTo, undoMissionRewind, killAgent, listAgents, loadConfig, respawnWithResume, sendToAgent, steerMission, planSwitchContext, setMissionModel, stderrExcerpt, switchMissionBackend, taskWorktreeReclaimed, turnPreparing, whileTurnPrepares } from '../../agent.js';
+import { BackendExhaustedError, ContextTooLargeError, TurnInFlightError, clientTurnState, getTurnState, interruptAgent, isAutonomousMission, isAiosProtectedMission, isRunning, rewindMissionTo, undoMissionRewind, killAgent, listAgents, loadConfig, respawnWithResume, sendToAgent, steerMission, planSwitchContext, setMissionModel, stderrExcerpt, switchMissionBackend, taskWorktreeReclaimed, turnPreparing, whileTurnPrepares } from '../../agent.js';
 import { missionModel } from '../../agent-config.js';
 import { sendAgentMessage, CrossTeamError, UnknownAgentError, UnknownMissionError, InvalidReplyError } from '../../agent-messages.js';
 import { cooldownReason, fallbackFor } from '../../backend-fallback.js';
@@ -2063,6 +2063,10 @@ export function registerRoutes(
     }
     const owned = ownedMissionOr404(req, res);
     if (!owned) return;
+    if (isAiosProtectedMission(owned.id)) {
+      res.status(409).json(apiError('aios_scope_fixed','AIOS protected proposal cannot change permission mode'));
+      return;
+    }
     const wanted = parsed.data.mode;
     // Fail closed: a typo must not read as "no ceiling".
     if (!isKnownPermissionMode(wanted)) {
@@ -2619,6 +2623,10 @@ export function registerRoutes(
       // are looked up per mission. Only a person (or the operator's token) answers late:
       // a mission token writing a message to itself is not an answer.
       const lateMission = typeof body.mission_id === 'string' ? body.mission_id : '';
+      if (lateMission && scopedDb(viewerFromRequest(req)).getMission(lateMission) && isAiosProtectedMission(lateMission)) {
+        res.status(409).json(apiError('aios_scope_fixed','AIOS protected proposal cannot resume an expired approval'));
+        return;
+      }
       if (lateMission && req.auth && req.auth.kind !== 'api-token' && !scope
         && scopedDb(viewerFromRequest(req)).getMission(lateMission) && isLateAnswerable(lateMission, req.params.id)) {
         const answeredByLate = viewerFromRequest(req)?.id;
@@ -2631,6 +2639,10 @@ export function registerRoutes(
     }
     if (!pending || !governed) {
       res.status(404).json(apiError('permission_request_gone', 'permission request not found (already resolved or expired)'));
+      return;
+    }
+    if (decision.behavior!=='deny' && isAiosProtectedMission(governed.id)) {
+      res.status(409).json(apiError('aios_scope_fixed','AIOS protected proposal cannot widen the approved tool scope'));
       return;
     }
     // Only what the card offered: a scope the agent never listed is not a thing

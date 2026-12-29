@@ -33,7 +33,7 @@ import type { IRouter, Request, Response } from 'express';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import { apiError } from '../../api-error.js';
-import { publishAgentUpdated, restartMissionProcess } from '../../agent.js';
+import { publishAgentUpdated, restartMissionProcess, isAiosProtectedMission } from '../../agent.js';
 import { agentExtraDirs, ExtraDirError, normalizeExtraDirs, setAgentExtraDirs, type AgentExtraDir } from '../../agent-extra-dirs.js';
 import { dbApi, type MissionRow, type TaskRow } from '../../db.js';
 import type { DbViewer } from '../../users/owned.js';
@@ -141,6 +141,10 @@ export function registerFenceGrantRoutes(app: IRouter, deps: { relaunch?: FenceG
     const body = BodySchema.safeParse(req.body ?? {});
     if (!refusalId.success || !body.success) {
       res.status(400).json(apiError('fence_grant_invalid', 'expected { decision: "allow" | "refuse" }'));
+      return;
+    }
+    if (body.data.decision==='allow' && isAiosProtectedMission(mission.id)) {
+      res.status(409).json(apiError('aios_scope_fixed','AIOS protected proposal cannot widen its approved folder scope'));
       return;
     }
     const found = findFenceRefusal(mission.id, refusalId.data);

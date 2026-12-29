@@ -649,3 +649,19 @@ test('an employee\'s mission on its own account gets the confined fence, the ope
     setConfig(previous);
   }
 });
+
+test('protected mission cannot send, steer, resume or switch into a second turn', async()=>{
+ const {db}=await import('./db.js');
+ const {sendToAgent,steerMission,respawnWithResume,switchMissionBackend,restartMissionProcess,setMissionModel,rewindMissionTo}=await import('./agent.js');
+ const id='00000000-0000-4000-8000-00000000a105';
+ const name='aios-fenced-'+'a'.repeat(24);
+ // The actual durable SQL trigger records this mission in the protected namespace.
+ db.prepare("INSERT INTO missions(id,agent_name,mission,status,started_at) VALUES(?,?,?,'completed',?)").run(id,name,'test-only',Date.now());
+ assert.equal(await sendToAgent(id,'another turn'),'turn_in_flight');
+ assert.deepEqual(await steerMission(id,'another turn'),{outcome:'unsupported'});
+ assert.equal(await respawnWithResume(id,'another turn'),false);
+ await assert.rejects(switchMissionBackend(id,{backend:'codex'}),/protected mission/);
+ await assert.rejects(setMissionModel(id,'paid'),/protected mission/);
+ await assert.rejects(rewindMissionTo(id,1),/protected mission/);
+ assert.equal(await restartMissionProcess(id),false);
+});

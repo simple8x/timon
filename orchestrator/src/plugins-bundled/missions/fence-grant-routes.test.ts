@@ -311,3 +311,13 @@ test('a task that moved on to another mission is left alone, and the old mission
   assert.equal(dbApi.getTask(taskId)!.status, 'IN_PROGRESS');
   assert.equal(relaunched.length, before);
 });
+
+test('AIOS protected proposal refuses a folder widening even from an authorized person', async()=>{
+ const agent='aios-fenced-'+'b'.repeat(24);
+ const id=mission(agent,adminId);
+ const card=refusal(id,agent,offer);
+ const before=relaunched.length;
+ const r=await call('POST',route(id,card),{cookie:adminCookie,body:{decision:'allow'}});
+ assert.equal(r.status,409,JSON.stringify(r.json));
+ assert.equal(relaunched.length,before);
+});

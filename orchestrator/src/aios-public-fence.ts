@@ -38,6 +38,13 @@ export function requireAiosMissionBinding(agent: string, marker: string | undefi
   if ((marker !== undefined || protectedName) && marker !== agent)
     throw new Error('AIOS protected mission binding missing or changed');
 }
+export function requireAiosInitialRoute(ctx: {agent:string;marker?:string;backend:string;model?:string|null;strict:boolean;resume:boolean;remote:boolean}, profilePath=process.env.TIMON_AIOS_PUBLIC_FENCE_PROFILE): void {
+  requireAiosMissionBinding(ctx.agent,ctx.marker);
+  if (ctx.marker===undefined) return;
+  if (!profilePath || !ctx.strict || ctx.resume || ctx.remote || ctx.backend!=='opencode' || ctx.model!==MODEL)
+    throw new Error('AIOS protected mission permits only its first strict free local turn');
+}
+
 
 const DIGEST = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;

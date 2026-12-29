@@ -1,4 +1,4 @@
-import { bindAiosBackendLaunch, requireAiosMissionBinding, finalizeAiosBackendLaunch } from './aios-public-fence.js';
+import { bindAiosBackendLaunch, requireAiosMissionBinding, finalizeAiosBackendLaunch, requireAiosInitialRoute } from './aios-public-fence.js';
 import { localLlmLevers, withLocalLlmLevers } from './local-llm.js';
 import { daemonMessage } from './daemon-message.js';
 import type { DispatchHold } from './dispatch-wait.js';
@@ -2667,6 +2667,14 @@ export function setDaemonNodeCheckForTest(check: (() => DaemonNodeCheck) | null)
   daemonNodeCheck = check ?? (() => checkDaemonNode());
 }
 
+function aiosMissionMarker(missionId: string): string|undefined {
+  return (db.prepare('SELECT agent_name FROM aios_fenced_missions WHERE id=?')
+    .get(missionId) as {agent_name:string}|undefined)?.agent_name;
+}
+export function isAiosProtectedMission(missionId:string):boolean {
+  return aiosMissionMarker(missionId)!==undefined;
+}
+
 async function spawnMissionProcess(
   backend: Backend,
   spawnOpts: BuildSpawnOpts,
@@ -2680,9 +2688,7 @@ async function spawnMissionProcess(
   confinement: { confined: boolean; remote: RemoteOrigin | null },
   readOnlyCommands?: Exclude<ReadOnlyMission, true>,
 ): Promise<MissionLaunch> {
-  const fencedMission = db.prepare('SELECT agent_name FROM aios_fenced_missions WHERE id=?')
-    .get(missionId) as {agent_name:string} | undefined;
-  requireAiosMissionBinding(agentName,fencedMission?.agent_name);
+  requireAiosMissionBinding(agentName,aiosMissionMarker(missionId));
   const untrusted = trust === 'third-party';
   const source = dbApi.getMission(missionId)?.source_meta;
   const readOnly = isReadOnlySource(source);
@@ -3118,6 +3124,11 @@ async function spawnTurn(args: {
       cfg.backend = launch.backend as AgentConfig['backend'];
     }
   }
+  // No direct/remote backend, inherited session, retry or read-only
+  // exemption may bypass the protected native launcher, including probes.
+  requireAiosInitialRoute({agent:agentName,marker:aiosMissionMarker(missionId),
+    backend:cfg.backend??defaultBackendName(),model:cfg.model,strict:strictWriteRequired(readOnlyMission),
+    resume:Boolean(args.resumeSession||reattach||args.agentCommand),remote:isRemoteBackend(cfg.backend)});
   // WORKING DIRECTORY (TIM-0148). Checked before the quota guard and anything
   // else that depends on the backend: a folder that is gone fails every backend
   // the same way, so it must never read as a dry backend to switch away from.
@@ -3226,6 +3237,8 @@ async function spawnTurn(args: {
   // capabilities (permissions, connectors) and so must know who will
   // serve the mission.
   const backend = getBackend(cfg.backend);
+  requireAiosInitialRoute({agent:agentName,marker:aiosMissionMarker(missionId),backend:backend.name,model:cfg.model,
+    strict:strictWriteRequired(readOnlyMission),resume:Boolean(args.resumeSession||reattach||args.agentCommand),remote:!!backend.openRemoteSession});
   requireStrictHost({ readOnlySource: readOnlyMission, remote: !!backend.openRemoteSession, unguarded: runsUnguarded(cfg.permission_mode) });
   // Free-only follows the task, whatever selected this backend (read-only and remote missions included).
   requireFreeRoute({ agentName, missionId }, { backend: backend.name, model: cfg.model ?? null }, 'mission');
@@ -3878,6 +3891,9 @@ export async function sendToAgent(
     assertAccountMayAct(sendRow?.owner_user_id);
     assertMissionProjectOpen(sendRow);
   }
+  // A second input to a persistent provider is another uncontrolled turn.
+  // Returning in-flight also prevents clients from automatically respawning.
+  if (aiosMissionMarker(missionId)!==undefined) return 'turn_in_flight';
   if (backendSwitches.has(missionId) || compactionHook?.isActive(missionId)) return 'turn_in_flight';
   // A new input starts a new turn: a replay still waiting would answer a
   // request nobody is asking any more.
@@ -4191,6 +4207,7 @@ export async function respawnWithResume(
   /** Cf. `sendToAgent`. */
   turn: { agentCommand?: boolean; replayContext?: boolean } = {},
 ): Promise<boolean> {
+  if (aiosMissionMarker(missionId)!==undefined) return false;
   if (backendSwitches.has(missionId) || compactionHook?.isActive(missionId)) return false;
   const live = running.get(missionId);
   if (live && (!live.terminationIntent || await outliveStoppingProcess(live))) return false; // still alive → sendToAgent
@@ -4415,6 +4432,7 @@ export async function setMissionModel(
   const m = dbApi.getMission(missionId);
   if (!m) return null;
   assertAccountMayAct(m.owner_user_id);
+  if (isAiosProtectedMission(missionId)) throw new Error('AIOS protected mission cannot switch model');
 
   const cfg = loadConfig(m.agent_name);
   const backendName = m.backend_override ?? cfg.backend ?? defaultBackendName();
@@ -4791,6 +4809,7 @@ async function spawnRecoveredTurn(
  * id of the `rewind` event.
  */
 export async function rewindMissionTo(missionId: string, fromEventId: number): Promise<number> {
+  if (isAiosProtectedMission(missionId)) throw new Error('AIOS protected mission cannot rewind');
   const live = running.get(missionId);
   if (live?.turnActive || turnPreparing(missionId) || turnRetryAwaited(missionId)) {
     throw new TurnInFlightError('a turn is in progress — wait for it to finish (or stop it) before rewinding');
@@ -4825,6 +4844,7 @@ export async function rewindMissionTo(missionId: string, fromEventId: number): P
  * while a turn runs or is being prepared.
  */
 export function undoMissionRewind(missionId: string): number | null {
+  if (isAiosProtectedMission(missionId)) return null;
   if (running.get(missionId)?.turnActive || turnPreparing(missionId) || turnRetryAwaited(missionId)) {
     throw new TurnInFlightError('a turn is in progress — the rewind can no longer be undone');
   }
@@ -4918,6 +4938,7 @@ export async function switchMissionBackend(
   const m = dbApi.getMission(missionId);
   if (!m) return null;
   assertAccountMayAct(m.owner_user_id);
+  if (aiosMissionMarker(missionId)!==undefined) throw new Error('AIOS protected mission cannot switch backend');
 
   if (backendSwitches.has(missionId)) {
     throw new TurnInFlightError('a backend switch is in progress — wait for it to finish');
@@ -5299,6 +5320,7 @@ export async function steerMission(
   assertAccountMayAct(mission?.owner_user_id);
   assertMissionProjectOpen(mission);
   if (!mission) return { outcome: 'not_running' };
+  if (aiosMissionMarker(missionId)!==undefined) return {outcome:'unsupported'};
   const live = running.get(missionId);
   if (!live || !live.turnActive) return { outcome: 'no_turn' };
   // A backend switch or a relaunch owns the process: nothing to redirect yet.
@@ -5801,6 +5823,7 @@ export function runningCountForAgent(agentName: string): number {
  * the process is gone (or after `waitMs`), true when there was one.
  */
 export async function restartMissionProcess(missionId: string, waitMs = 10_000): Promise<boolean> {
+  if (aiosMissionMarker(missionId)!==undefined) return false;
   const ra = running.get(missionId);
   if (!ra) return false;
   ra.terminationIntent = 'stopped'; // a relaunch, not an error
