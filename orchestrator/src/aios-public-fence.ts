@@ -82,7 +82,7 @@ function trustedFile(path: string, limit: number): Buffer {
     return raw;
   } finally { closeSync(fd); }
 }
-type Launch = { cmd: string; args: string[] };
+type Launch = { cmd: string; args: string[]; env?: NodeJS.ProcessEnv };
 function policyDigest(path: string): string {
   if (!canonicalPath(path) || realpathSync(path) !== path) throw new Error('AIOS policy path is not canonical');
   const fd=openSync(path, constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
@@ -138,7 +138,19 @@ export function finalizeAiosBackendLaunch(ctx: { agent: string; mission: string 
     throw new Error('AIOS unexpected resource wrapper priority');
   if (args[executable]!=='/usr/bin/python3')
     throw new Error('AIOS resource wrapper lost its protected shim');
-  for(const command of ['/usr/bin/systemd-run','/usr/bin/nice','/usr/bin/ionice']) trustedFile(command,16*1024*1024);
+  for(const command of ['/usr/bin/systemd-run','/usr/bin/nice','/usr/bin/ionice','/usr/bin/env']) trustedFile(command,16*1024*1024);
   args[cut+1]='/usr/bin/nice';args[cut+4]='/usr/bin/ionice';
-  return {cmd:'/usr/bin/systemd-run',args};
+  if (process.getuid===undefined) throw new Error('AIOS resource scope requires a local Linux UID');
+  return protectedManagerScope(args,cut,env,process.getuid());
+}
+
+/** The strict provider environment is intentionally bus-free. Lend the outer
+ * systemd client only its own UID's manager address; take it away before the
+ * trusted shim, native fence or provider process sees it. */
+export function protectedManagerScope(args: string[], cut: number, env: NodeJS.ProcessEnv, uid: number): Launch {
+  const runtime='/run/user/'+uid;
+  const unset=['XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','INVOCATION_ID','SYSTEMD_EXEC_PID'].flatMap(k=>['-u',k]);
+  return {cmd:'/usr/bin/systemd-run',
+    args:[...args.slice(0,cut+1),'/usr/bin/env',...unset,'--',...args.slice(cut+1)],
+    env:{...env,XDG_RUNTIME_DIR:runtime,DBUS_SESSION_BUS_ADDRESS:'unix:path='+runtime+'/bus'}};
 }

@@ -64,3 +64,20 @@ test('protected first turn cannot use remote, alternate route, read-only exempti
    assert.throws(()=>requireAiosInitialRoute({...first,...v},'/pinned'));
  assert.throws(()=>requireAiosInitialRoute(first,''));
 });
+
+test('protected resource scope gets only its own manager bus, shim gets none',async t=>{
+ if(process.platform!=='linux'||process.getuid===undefined){t.skip('Linux resource scope');return;}
+ const {protectedManagerScope}=await import('./aios-public-fence.js');
+ const env={TIMON_AGENT:ctx.agent,TIMON_MISSION_ID:ctx.mission,HOME:'/private',
+   XDG_RUNTIME_DIR:'/attacker',DBUS_SESSION_BUS_ADDRESS:'unix:path=/attacker'};
+ const outer={cmd:'systemd-run',args:['--user','--scope','--quiet','--collect','--unit=timon-test.scope','--',
+   '/usr/bin/nice','-n','5','/usr/bin/ionice','-c','3','/usr/bin/python3','-I','/opt/aios/shim.py']};
+ const sealed=protectedManagerScope(outer.args,5,env,process.getuid());
+ const runtime='/run/user/'+process.getuid();
+ assert.equal(sealed.cmd,'/usr/bin/systemd-run');
+ assert.equal(sealed.env?.XDG_RUNTIME_DIR,runtime);
+ assert.equal(sealed.env?.DBUS_SESSION_BUS_ADDRESS,'unix:path='+runtime+'/bus');
+ assert.equal(env.XDG_RUNTIME_DIR,'/attacker');
+ assert.deepEqual(sealed.args.slice(6),['/usr/bin/env','-u','XDG_RUNTIME_DIR','-u','DBUS_SESSION_BUS_ADDRESS','-u','INVOCATION_ID','-u','SYSTEMD_EXEC_PID','--',
+   '/usr/bin/nice','-n','5','/usr/bin/ionice','-c','3','/usr/bin/python3','-I','/opt/aios/shim.py']);
+});

@@ -2926,7 +2926,7 @@ async function spawnMissionProcess(
   // Nothing awaited between the final pin check and the spawn. The
   // protected shim is inside the resource scope, immediately before native
   // Landlock admission; ordinary missions keep the original launch.
-  let sealedLaunch: {cmd:string;args:string[]};
+  let sealedLaunch: {cmd:string;args:string[];env?:NodeJS.ProcessEnv};
   try { sealedLaunch=finalizeAiosBackendLaunch({agent:agentName,mission:missionId},launch,procEnv); }
   catch (error) { releaseFencePolicy(launch.fence); throw error; }
   // Preserve the single host launch invocation and its Windows job wrapper;
@@ -2935,7 +2935,7 @@ async function spawnMissionProcess(
   assertSpawnPinned(spec);
   const proc = host.spawn(launch.cmd, launch.args, {
     cwd: cwd ?? process.cwd(),
-    env: procEnv,
+    env: sealedLaunch.env ?? procEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
     ...(jobRun ? { jobRun } : {}),
     ...(jobRun && jobJoin ? { jobJoin } : {}),
