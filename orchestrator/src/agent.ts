@@ -2929,8 +2929,11 @@ async function spawnMissionProcess(
   let sealedLaunch: {cmd:string;args:string[]};
   try { sealedLaunch=finalizeAiosBackendLaunch({agent:agentName,mission:missionId},launch,procEnv); }
   catch (error) { releaseFencePolicy(launch.fence); throw error; }
+  // Preserve the single host launch invocation and its Windows job wrapper;
+  // the only change for a protected Linux mission is the sealed command.
+  launch.cmd=sealedLaunch.cmd;launch.args=sealedLaunch.args;
   assertSpawnPinned(spec);
-  const proc = host.spawn(sealedLaunch.cmd, sealedLaunch.args, {
+  const proc = host.spawn(launch.cmd, launch.args, {
     cwd: cwd ?? process.cwd(),
     env: procEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
