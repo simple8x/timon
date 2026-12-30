@@ -20,7 +20,7 @@ export { AIOS_FENCED_PREFIX, AIOS_FENCED_MISSION_SQL, requireAiosMissionBinding 
 export function aiosWriterRouteAllowed(backend: string, model: string | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   if (backend === AIOS_PUBLIC_WRITER_ROUTE.backend && model === AIOS_PUBLIC_WRITER_ROUTE.model) return true;
   return env.TIMON_AIOS_WRITER_ROUTE === CLOUDFLARE_ROUTE.family && backend === AIOS_PUBLIC_WRITER_ROUTE.backend
-    && typeof model === 'string' && model.startsWith(`${CLOUDFLARE_ROUTE.modelNamespace}/@`);
+    && typeof model === 'string' && model.startsWith(`${CLOUDFLARE_ROUTE.modelNamespace}/@`); // portability: provider/model identifier, not a filesystem path
 }
 
 export function requireAiosInitialRoute(ctx: {agent:string;marker?:string;backend:string;model?:string|null;strict:boolean;resume:boolean;remote:boolean}, profilePath=process.env.TIMON_AIOS_PUBLIC_FENCE_PROFILE): void {

@@ -41,7 +41,7 @@ export type StrictRouteFamily = 'codex-openai' | 'claude-anthropic' | 'opencode-
  * backend asked for a model of the route's own namespace is that route, never the anonymous
  * one; every other launch keeps the family its backend declares. */
 export function resolveStrictRouteFamily(family: StrictRouteFamily | null, model: string | null | undefined): StrictRouteFamily | null {
-  if (family === 'opencode-anonymous-free' && typeof model === 'string' && model.startsWith(`${CLOUDFLARE_ROUTE.modelNamespace}/`)) return CLOUDFLARE_ROUTE.family;
+  if (family === 'opencode-anonymous-free' && typeof model === 'string' && model.startsWith(`${CLOUDFLARE_ROUTE.modelNamespace}/`)) return CLOUDFLARE_ROUTE.family; // portability: provider/model identifier, not a filesystem path
   return family;
 }
 
