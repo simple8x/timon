@@ -7,6 +7,8 @@ import { join } from 'node:path';
 import type { RouteFailureProbe } from './backends/types.js';
 
 const MAX_BYTES = 64 * 1024;
+// Bound TOTAL synchronous work per poll, not merely the allocation for each read.
+const MAX_WINDOWS_PER_POLL = 4;
 const MAX_ENTRIES = 64;
 const DIR_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const FILE_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -27,10 +29,10 @@ export function createOpenCodeQuotaProbe(home:string,providerDirectory:string):R
   const initial=lstatSync(data,{bigint:true});
   if(!initial.isDirectory())throw new Error('strict provider data directory missing');
   let root:number|undefined, log:number|undefined, file:number|undefined, filename:string|undefined;
-  let offset=0n, highWater=0n, invalid=false, observed=false;
+  let offset=0n, highWater=0n, invalid=false, observed=false, skipBaselineTail=false;
   const endTurn=():void=>{
     for(const fd of [file,log,root])if(fd!==undefined)try{closeSync(fd);}catch{/* already closed */}
-    root=log=file=undefined;filename=undefined;offset=highWater=0n;invalid=false;
+    root=log=file=undefined;filename=undefined;offset=highWater=0n;invalid=false;skipBaselineTail=false;
   };
   const logDir=():number|undefined=>{
     if(root===undefined)return;
@@ -68,6 +70,12 @@ export function createOpenCodeQuotaProbe(home:string,providerDirectory:string):R
         highWater=s.size;return;
       }
       file=next;next=undefined;filename=name;offset=baseline?s.size:0n;highWater=s.size;
+      // A line begun before this turn is not evidence of the current turn.
+      if(baseline&&offset>0n){
+        const last=Buffer.alloc(1);
+        if(readSync(file,last,0,1,offset-1n)!==1){invalid=true;return;}
+        skipBaselineTail=last[0]!==0x0a;
+      }
     }finally{if(next!==undefined)closeSync(next);}
   };
   const probe:RouteFailureProbe=()=>{
@@ -79,14 +87,25 @@ export function createOpenCodeQuotaProbe(home:string,providerDirectory:string):R
       const d=logDir();if(d===undefined||invalid)return null;
       findLog(d,false);
       if(file===undefined||invalid)return null;
+      if(observed)return QUOTA;
       const size=stat(file).size;
-      if(size<highWater||size<offset||size-offset>BigInt(MAX_BYTES)){invalid=true;return null;}
+      if(size<highWater||size<offset){invalid=true;return null;}
       highWater=size;
-      const bytes=Buffer.alloc(Number(size-offset));
-      const n=readSync(file,bytes,0,bytes.length,offset);
-      if(n!==bytes.length)return null;
-      const lines=bytes.toString('utf8').split('\n');lines.pop(); // only a complete line
-      if(lines.some(quotaLine)){observed=true;return QUOTA;}
+      // Read only what this turn appended, in windows of at most MAX_BYTES, and move past each
+      // complete line: the cap bounds one read, not the whole turn (a turn of retries can log
+      // far more than one window). A partial last line is read again on the next call.
+      for(let window=0;window<MAX_WINDOWS_PER_POLL&&offset<size;window++){
+        const want=size-offset>BigInt(MAX_BYTES)?MAX_BYTES:Number(size-offset);
+        const bytes=Buffer.alloc(want);
+        const n=readSync(file,bytes,0,want,offset);
+        if(n!==want)return null;
+        const end=bytes.lastIndexOf(0x0a);
+        if(end<0){if(want===MAX_BYTES)invalid=true;return null;} // one line longer than a window: unknown
+        const lines=bytes.subarray(0,end).toString('utf8').split('\n');
+        if(skipBaselineTail){lines.shift();skipBaselineTail=false;}
+        offset+=BigInt(end+1);
+        if(lines.some(quotaLine)){observed=true;return QUOTA;}
+      }
       return null;
     }catch{invalid=true;return null;}
     finally{if(check!==undefined)closeSync(check);}

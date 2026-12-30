@@ -8035,7 +8035,12 @@ export const dbApi = {
     // may carry the residue of an earlier blockage, it is not reset to NULL on
     // re-dispatch (see assignTaskMissionStmt).
     if (!prev || prev.status === 'DONE' || prev.status === 'BLOCKED') return 'noop';
-    const requeueable = isRequeueableInterruption(reason);
+    // Once a free-only task has an assigned mission, a terminal interruption
+    // cannot grant a new inference attempt (including a manual kill/idle reap).
+    // Retain its diagnosis; the next task attempt is a human decision.
+    const mission = prev.mission_id ? getMissionStmt.get(prev.mission_id) as MissionRow | undefined : undefined;
+    const noReplay = !!prev.mission_id && (prev.free_only === 1 || mission?.free_only === 1);
+    const requeueable = !noReplay && isRequeueableInterruption(reason);
     const attempt = (prev.requeue_count ?? 0) + 1;
     if (requeueable && attempt <= MAX_SYSTEM_REQUEUES) {
       // Exponential backoff: replaying a task the instant its mission died
@@ -8047,12 +8052,14 @@ export const dbApi = {
     }
     // Counted BEFORE the block: `task_blocked` wakes the pilot synchronously,
     // and its recap reads this count to say whether a requeue is still open.
-    if (countsTowardCrashLoop(reason)) countSystemDeathStmt.run(id);
+    if (!noReplay && countsTowardCrashLoop(reason)) countSystemDeathStmt.run(id);
     // At the cap the reason has to say the replays are over, or a replayable
     // cause on a BLOCKED task reads as a requeue still to come (TIM-0149).
     const reasonText = requeueable
       ? `${blockedReason} ${describeExhaustedRequeues(id, attempt)}`
-      : blockedReason;
+      : noReplay && isRequeueableInterruption(reason)
+        ? `${blockedReason} Free-only task was not automatically replayed; restarting is a human decision.`
+        : blockedReason;
     const reasonCode = blockedReasonCode && requeueable
       ? daemonMessage(blockedReasonCode.code, { ...blockedReasonCode.params, exhausted: attempt, taskId: id })
       : blockedReasonCode;

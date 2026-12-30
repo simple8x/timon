@@ -85,3 +85,40 @@ test('observed negative diagnostic survives closing FDs but is reset on a new tu
   f.begin();assert.equal(f.probe.observedFailure!(),false);assert.equal(f.probe(),null);
  }finally{f.close();}
 });
+
+test('progressive scans keep quota evidence after a verbose burst over 64 KiB',options,()=>{
+ const f=fixture();
+ try {
+  const file=join(f.log,'provider.log');writeFileSync(file,'start\n');f.begin();
+  for(let i=0;i<800;i++)appendFileSync(file,`INFO 2026-12-30T00:53:46 retry ${i} padding=${'x'.repeat(100)}\n`);
+  assert.equal(f.probe(),null);appendFileSync(file,marker);assert.match(f.probe()!,/free usage limit reached/);
+ }finally{f.close();}
+});
+
+test('successive small polls advance the offset beyond 64 KiB cumulatively',options,()=>{
+ const f=fixture();
+ try {
+  const file=join(f.log,'provider.log');writeFileSync(file,'start\n');f.begin();
+  for(let i=0;i<120;i++){appendFileSync(file,`INFO retry ${i} ${'y'.repeat(600)}\n`);assert.equal(f.probe(),null);}
+  appendFileSync(file,marker);assert.match(f.probe()!,/free usage limit reached/);
+ }finally{f.close();}
+});
+
+test('bounded poll will not scan an arbitrary backlog in a single synchronous call',options,()=>{
+ const f=fixture();
+ try {
+  const file=join(f.log,'provider.log');writeFileSync(file,'start\n');f.begin();
+  appendFileSync(file,('INFO '+ 'x'.repeat(1018)+'\n').repeat(400)+marker);
+  assert.equal(f.probe(),null,'backlog exceeds total synchronous budget');
+  assert.match(f.probe()!,/free usage limit reached/,'a later poll reaches the same complete line');
+ }finally{f.close();}
+});
+
+test('a line begun before the turn cannot become current quota evidence by appending its suffix',options,()=>{
+ const f=fixture();
+ try {
+  const file=join(f.log,'provider.log');writeFileSync(file,'INFO stale line ');f.begin();
+  appendFileSync(file,marker);assert.equal(f.probe(),null);
+  appendFileSync(file,marker);assert.match(f.probe()!,/free usage limit reached/);
+ }finally{f.close();}
+});

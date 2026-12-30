@@ -2909,6 +2909,9 @@ function qualifyMissionDeath(
   const persisted = toInterruptionReason(mission?.interrupted_reason);
   if (isFreeRouteStop(persisted)) return { reason: persisted!, detail: undefined, quotaResetsAt: null };
   if (isFreeRouteStop(guessed)) return { reason: guessed, detail: undefined, quotaResetsAt: null };
+  if (mission?.free_only === 1 && (guessed === 'killed' || guessed === 'stopped')) {
+    return { reason: guessed, detail: undefined, quotaResetsAt: null };
+  }
   if (mission?.free_only === 1 && ['crash', 'timeout', 'unknown', 'rate_limit', 'exhausted', 'backend_unavailable', 'overloaded'].includes(guessed)) {
     return { reason: 'free_route_unknown', detail: undefined, quotaResetsAt: null };
   }

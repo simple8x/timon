@@ -45,6 +45,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     else {
       send({ method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
       send({ id: m.id, result: { stopReason: 'end_turn' } });
+      if (mode === 'die-after') setTimeout(() => process.kill(process.pid, 'SIGKILL'), 200);
     }
   } else if (m.method === 'session/cancel') {
     if (pending !== null) { send({ id: pending, result: { stopReason: 'cancelled' } }); pending = null; }
@@ -195,4 +196,36 @@ test('free one-shot observes explicit quota and rejects without retry', { skip: 
   const before = launches.length;
   await assert.rejects(oneShotPrompt('fs.free', { ...base, backend: 'opencode', model: 'opencode/free-model' }, 'say quota', 't', undefined, 8000), /free usage limit reached/i);
   assert.equal(launches.length - before, 1);
+});
+
+test('a user STOP on an unfinished free-only task between turns cannot requeue it', { skip: !linux }, async () => {
+  const taskId = randomUUID();
+  const before = launches.length;
+  dbApi.createTask(taskId, 'free route user stop', 'fs.free', { type: 'chore', description: 'say okay' });
+  const stop = startDispatcher(40);
+  try {
+    await until(() => missionsOf(taskId).length === 1 && !agents.missionTurnActive(missionsOf(taskId)[0]!)
+      && db.prepare("SELECT id FROM events WHERE mission_id = ? AND type = 'result'").get(missionsOf(taskId)[0]!) != null);
+    const id = missionsOf(taskId)[0]!;
+    assert.equal(dbApi.getTask(taskId)!.status, 'IN_PROGRESS');
+    assert.equal(agents.killAgent(id, { source: 'test user STOP' }), 'killed');
+    await until(() => dbApi.getMission(id)!.status !== 'running');
+    await until(() => dbApi.getTask(taskId)!.status !== 'IN_PROGRESS');
+    assert.equal(dbApi.getMission(id)!.interrupted_reason, 'killed', 'manual STOP retains its existing mission diagnosis');
+    assert.equal(dbApi.getTask(taskId)!.status, 'BLOCKED', 'STOP must not requeue an unfinished free-only task');
+    assert.equal(requeueRecentSystemDeaths(), 0);
+    assert.equal(requeueBackendBlockedTasks(Date.now() + 86_400_000), 0);
+    assert.equal(launches.length - before, 1);
+  } finally { stop(); }
+});
+
+
+test('unexpected process death after a successful turn does not requeue the unfinished free-only task', { skip: !linux }, async () => {
+  const r = await runTask('fs.free', 'die-after');
+  assert.equal(r.mission.interrupted_reason, 'free_route_unknown');
+  assert.equal(r.task.status, 'BLOCKED');
+  assert.equal(r.missions.length, 1);
+  assert.equal(r.spawned, 1);
+  assert.equal(failedResults(r.mission.id).length, 0, 'do not invent an error result for an already completed turn');
+  assert.equal(requeueRecentSystemDeaths(), 0);
 });
