@@ -9,12 +9,24 @@ import { dirname, isAbsolute, normalize } from 'node:path';
 
 import { AIOS_FENCED_PREFIX, requireAiosMissionBinding } from './aios-protected-mission.js';
 import { AIOS_PUBLIC_WRITER_ROUTE } from './strict-route.js';
+import { CLOUDFLARE_ROUTE } from './strict-cloudflare-constants.js';
 export { AIOS_FENCED_PREFIX, AIOS_FENCED_MISSION_SQL, requireAiosMissionBinding } from './aios-protected-mission.js';
+
+/** The writer routes a protected AIOS mission may take. The owner-reviewed OpenCode route is
+ * unchanged. The Cloudflare Workers AI route is an EXPLICIT operator opt-in of the daemon
+ * environment (`TIMON_AIOS_WRITER_ROUTE=cloudflare-workers-ai`), on the opencode backend and
+ * the route's own model namespace; its exact model, account and cost evidence are then
+ * enforced by strict-cloudflare-route.ts (HOLD before inference without free evidence). */
+export function aiosWriterRouteAllowed(backend: string, model: string | null | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (backend === AIOS_PUBLIC_WRITER_ROUTE.backend && model === AIOS_PUBLIC_WRITER_ROUTE.model) return true;
+  return env.TIMON_AIOS_WRITER_ROUTE === CLOUDFLARE_ROUTE.family && backend === AIOS_PUBLIC_WRITER_ROUTE.backend
+    && typeof model === 'string' && model.startsWith(`${CLOUDFLARE_ROUTE.modelNamespace}/@`);
+}
 
 export function requireAiosInitialRoute(ctx: {agent:string;marker?:string;backend:string;model?:string|null;strict:boolean;resume:boolean;remote:boolean}, profilePath=process.env.TIMON_AIOS_PUBLIC_FENCE_PROFILE): void {
   requireAiosMissionBinding(ctx.agent,ctx.marker);
   if (ctx.marker===undefined) return;
-  if (!profilePath || !ctx.strict || ctx.resume || ctx.remote || ctx.backend!==AIOS_PUBLIC_WRITER_ROUTE.backend || ctx.model!==AIOS_PUBLIC_WRITER_ROUTE.model)
+  if (!profilePath || !ctx.strict || ctx.resume || ctx.remote || !aiosWriterRouteAllowed(ctx.backend, ctx.model))
     throw new Error('AIOS protected mission permits only its first strict free local turn');
 }
 
@@ -104,7 +116,7 @@ type Context = {
 export function bindAiosBackendLaunch(ctx: Context, launch: Launch, profilePath = process.env.TIMON_AIOS_PUBLIC_FENCE_PROFILE): Launch {
   if (!ctx.agent.toLowerCase().startsWith(AIOS_FENCED_PREFIX)) return launch;
   if (!profilePath || ctx.platform !== 'linux' || !ctx.strict || !ctx.freeOnly || !ctx.nativeFence ||
-      ctx.backend !== AIOS_PUBLIC_WRITER_ROUTE.backend || ctx.model !== AIOS_PUBLIC_WRITER_ROUTE.model || !UUID.test(ctx.mission))
+      !aiosWriterRouteAllowed(ctx.backend, ctx.model) || !UUID.test(ctx.mission))
     throw new Error('AIOS protected proposal requires an exact strict free local fence');
   const profile = parseAiosFenceProfile(JSON.parse(trustedFile(profilePath,8192).toString('utf8')));
   if (profile.agent !== ctx.agent || profile.workspace !== ctx.cwd ||

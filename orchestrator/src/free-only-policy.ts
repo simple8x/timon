@@ -20,7 +20,7 @@
  * native compaction). Nothing is sent when the policy cannot be read. */
 import { agentModelOn } from './agent-config.js';
 import { MissionPreflightRefusedError } from './resources.js';
-import { isFreeFamily, isProvenFreeFamily, type StrictRouteFamily } from './strict-route.js';
+import { isFreeFamily, isProvenFreeFamily, resolveStrictRouteFamily, type StrictRouteFamily } from './strict-route.js';
 
 /** A backend and model someone is about to run, or asked to. */
 export type Route = { backend: string | null; model: string | null };
@@ -43,6 +43,9 @@ export function setFreeOnlyReaders(next: PolicyReaders | null): void { readers =
  * one of its own provider's (`opencode/…`), the provider its anonymous route serves. Opencode
  * on another provider's model, or on its configured default, is an ordinary (paid) request. */
 export function routeAsksFree(family: StrictRouteFamily | null, model: string | null | undefined): boolean {
+  // The Cloudflare Workers AI route (opencode on its own model namespace) is always free-only:
+  // it never runs outside the route gate, wherever it was asked.
+  if (resolveStrictRouteFamily(family, model) === 'cloudflare-workers-ai') return true;
   if (family === 'opencode-anonymous-free') return typeof model === 'string' && model.startsWith('opencode/');
   return isFreeFamily(family);
 }
@@ -73,7 +76,8 @@ export function effectiveRoute(agent: Route | null, row: { backend_override?: st
 
 /** A route that may be taken under free-only: proven free, on a model of that route's own provider. */
 export function isProvenFreeRoute(family: StrictRouteFamily | null, model: string | null | undefined): boolean {
-  return isProvenFreeFamily(family) && routeAsksFree(family, model);
+  const resolved = resolveStrictRouteFamily(family, model);
+  return isProvenFreeFamily(resolved) && routeAsksFree(resolved, model);
 }
 
 export function freeOnlyFor(scope: InferenceScope, env: NodeJS.ProcessEnv = process.env, read: PolicyReaders | null = readers): boolean {

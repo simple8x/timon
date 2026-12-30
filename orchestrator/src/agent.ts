@@ -163,7 +163,7 @@ import { endMarkedProcesses, leftoverOpsFor, markPrefix, MISSION_MARK, missionMa
 import { closeLaunchSeal, openLaunchSeal } from './backends/launch-seal.js';
 import { assertSpawnPinned, buildSealedSpawn } from './backends/sealed-spawn.js';
 import { declaredRouteFamily, requireFreeProvider, requireStrictFence, requireStrictHost, requireStrictProvider, requireStrictProviderDeclaration, strictRouteBinding, strictWriteRequired } from './strict-host-preflight.js';
-import { isProvenFreeFamily, requireStrictRoute, strictRouteArgs } from './strict-route.js';
+import { isProvenFreeFamily, requireStrictRoute, resolveStrictRouteFamily, strictRouteArgs } from './strict-route.js';
 import { anonymousFreeProcessEnv, backendAsksFree, effectiveRoute, freeOnlyFor, requireFreeOnlyRoute, setFreeOnlyReaders, type InferenceScope, type Route } from './free-only-policy.js';
 import { parkProviderScratch } from './backends/provider-scratch.js';
 import { packageCacheEnv } from './backends/package-cache-env.js';
@@ -2905,9 +2905,12 @@ async function spawnMissionProcess(
       // which the provider check below then reads (strict-route.ts).
       const bound = strictRouteBinding(backend.name);
       const route = await requireStrictRoute({
-        family: bound?.family ?? null, provider: bound?.provider ?? null, model: spawnOpts.cfg.model,
+        family: resolveStrictRouteFamily(bound?.family ?? null, spawnOpts.cfg.model), provider: bound?.provider ?? null, model: spawnOpts.cfg.model,
         env: procEnv, args: spec.args, cwd: cwd ?? null, missionDir: tmpDir, freeOnly,
+        fencePolicy: launch.fence?.state === 'fenced' ? launch.fence.policy : null,
       });
+      // A route that holds something for this launch (the Cloudflare broker) lets it go on any refusal below.
+      routeAfterExit = route.afterExit;
       if (isProvenFreeFamily(route.evidence.family)) {
         dbApi.markMissionFreeOnly(missionId);
         const task = dbApi.getTaskByMission(missionId);
@@ -2924,34 +2927,42 @@ async function spawnMissionProcess(
         witness();
         route.witness();
       }
-      routeAfterExit = route.afterExit;
       if (freeOnly) observeRouteFailure = route.observeFailure;
       const e = route.evidence;
       process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ${e.family} provider=${e.provider} endpoint=${e.endpoint} model=${e.model ?? 'default'} credential=${e.credential} cost=${e.cost} tools=${e.toolCalling} policy=${e.policy}\n`);
-    } catch (error) { releaseFencePolicy(launch.fence); throw error; }
+    } catch (error) { releaseFencePolicy(launch.fence); void routeAfterExit?.().catch(() => undefined); throw error; }
   }
   // Nothing awaited between the final pin check and the spawn. The
   // protected shim is inside the resource scope, immediately before native
   // Landlock admission; ordinary missions keep the original launch.
   let sealedLaunch: {cmd:string;args:string[];env?:NodeJS.ProcessEnv};
   try { sealedLaunch=finalizeAiosBackendLaunch({agent:agentName,mission:missionId},launch,procEnv); }
-  catch (error) { releaseFencePolicy(launch.fence); throw error; }
+  catch (error) { releaseFencePolicy(launch.fence); void routeAfterExit?.().catch(() => undefined); throw error; }
   // Preserve the single host launch invocation and its Windows job wrapper;
   // the only change for a protected Linux mission is the sealed command.
   launch.cmd=sealedLaunch.cmd;launch.args=sealedLaunch.args;
   assertSpawnPinned(spec);
-  const proc = host.spawn(launch.cmd, launch.args, {
-    cwd: cwd ?? process.cwd(),
-    env: sealedLaunch.env ?? procEnv,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    ...(jobRun ? { jobRun } : {}),
-    ...(jobRun && jobJoin ? { jobJoin } : {}),
-  }) as ChildProcessWithoutNullStreams;
+  // One spawn. If it throws, what the route holds for this launch (the Cloudflare broker) ends with it.
+  let spawned: ChildProcessWithoutNullStreams | undefined;
+  try {
+    spawned = host.spawn(launch.cmd, launch.args, {
+      cwd: cwd ?? process.cwd(),
+      env: sealedLaunch.env ?? procEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(jobRun ? { jobRun } : {}),
+      ...(jobRun && jobJoin ? { jobJoin } : {}),
+    }) as ChildProcessWithoutNullStreams;
+  } finally {
+    if (!spawned) void routeAfterExit?.().catch(() => undefined);
+  }
+  const proc = spawned;
   if (jobRun) watchJobRunLaunch(proc);
   // A free route's spend is compared again once the process ended (strict-route.ts): a move
   // cannot be undone, so it is reported and refuses every later launch on that key.
   if (routeAfterExit) {
     const after = routeAfterExit;
+    // A process that never started has no exit: what the route holds (the broker) still ends.
+    proc.once('error', () => { void after().catch(() => undefined); });
     proc.once('exit', () => {
       void after().then((problem) => {
         if (problem) process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ROUTE VIOLATION: ${problem}; later launches on this route key are refused\n`);
@@ -8682,7 +8693,7 @@ function agentRouteOf(name: string): Route | null {
 }
 
 function requireFreeRoute(scope: InferenceScope, route: Route, what: string): boolean {
-  return requireFreeOnlyRoute(scope, route.backend ? strictRouteBinding(route.backend)?.family ?? null : null, route, what);
+  return requireFreeOnlyRoute(scope, route.backend ? resolveStrictRouteFamily(strictRouteBinding(route.backend)?.family ?? null, route.model) : null, route, what);
 }
 
 /** A free-only process may serve only the route it was launched under. A

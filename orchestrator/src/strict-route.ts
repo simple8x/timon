@@ -31,8 +31,19 @@ import { isAbsolute, join, relative } from 'node:path';
 import { MissionPreflightRefusedError } from './resources.js';
 import { createOpenCodeQuotaProbe } from './strict-opencode-quota.js';
 import type { RouteFailureProbe } from './backends/types.js';
+import type { FencePolicy } from './host/isolation.js';
+import { CLOUDFLARE_FREE_EVIDENCE_SOURCES, CLOUDFLARE_QUALIFIED_MODELS, CLOUDFLARE_ROUTE } from './strict-cloudflare-constants.js';
+import type { CloudflareRouteDeps } from './strict-cloudflare-route.js';
 
-export type StrictRouteFamily = 'codex-openai' | 'claude-anthropic' | 'opencode-anonymous-free' | 'codex-responses';
+export type StrictRouteFamily = 'codex-openai' | 'claude-anthropic' | 'opencode-anonymous-free' | 'codex-responses' | 'cloudflare-workers-ai';
+
+/** R1 for the explicit Cloudflare Workers AI route (strict-cloudflare-route.ts): an opencode
+ * backend asked for a model of the route's own namespace is that route, never the anonymous
+ * one; every other launch keeps the family its backend declares. */
+export function resolveStrictRouteFamily(family: StrictRouteFamily | null, model: string | null | undefined): StrictRouteFamily | null {
+  if (family === 'opencode-anonymous-free' && typeof model === 'string' && model.startsWith(`${CLOUDFLARE_ROUTE.modelNamespace}/`)) return CLOUDFLARE_ROUTE.family;
+  return family;
+}
 
 /** OpenCode: only the anonymous route of its own `opencode` provider. Versions
  * are the ones whose config loading was read and observed (1.19.5, owner-named);
@@ -58,7 +69,7 @@ export const AIOS_PUBLIC_WRITER_ROUTE = Object.freeze({
 
 /** Every `OPENCODE_*` variable the process receives, exactly; any other is removed.
  * Sources (opencode 1.19.5): config/config.ts, auth/index.ts, effect/runtime-flags.ts. */
-const OPENCODE_FIXED_FLAGS = Object.freeze({
+export const OPENCODE_FIXED_FLAGS = Object.freeze({
   OPENCODE_DISABLE_PROJECT_CONFIG: '1', // no opencode.json / .opencode of the project
   OPENCODE_PURE: '1', // no external plugin
   OPENCODE_DISABLE_CLAUDE_CODE: '1', // no ~/.claude prompt or skills
@@ -102,20 +113,22 @@ export const ROUTE_METADATA_MAX_BYTES = 16 * 1024 * 1024;
 
 /** Changes whenever any qualification rule above changes. */
 export const STRICT_ROUTE_POLICY_REVISION = createHash('sha256')
-  .update(JSON.stringify({ v: 1, OPENCODE_ROUTE, OPENCODE_FIXED_FLAGS, RESPONSES_ENDPOINTS, ROUTE_METADATA_TIMEOUT_MS, ROUTE_METADATA_MAX_BYTES }))
+  .update(JSON.stringify({ v: 1, OPENCODE_ROUTE, OPENCODE_FIXED_FLAGS, RESPONSES_ENDPOINTS, ROUTE_METADATA_TIMEOUT_MS, ROUTE_METADATA_MAX_BYTES, CLOUDFLARE_ROUTE, CLOUDFLARE_QUALIFIED_MODELS, CLOUDFLARE_FREE_EVIDENCE_SOURCES }))
   .digest('hex').slice(0, 16);
 
-export const FREE_FAMILIES: ReadonlySet<StrictRouteFamily> = new Set(['opencode-anonymous-free', 'codex-responses']);
+export const FREE_FAMILIES: ReadonlySet<StrictRouteFamily> = new Set(['opencode-anonymous-free', 'codex-responses', 'cloudflare-workers-ai']);
 export function isFreeFamily(family: StrictRouteFamily | null | undefined): boolean { return !!family && FREE_FAMILIES.has(family); }
 
 /** Families whose zero cost is proven BEFORE any request: no billable credential can reach
- * the process. A Responses route proves its price list at launch, not each request. */
-export const PROVEN_FREE_FAMILIES: ReadonlySet<StrictRouteFamily> = new Set(['opencode-anonymous-free']);
+ * the process. A Responses route proves its price list at launch, not each request.
+ * Cloudflare Workers AI: the credential stays with the daemon's broker, which reads fresh
+ * provider free hard-cap evidence before EVERY request and sends nothing without it (HOLD). */
+export const PROVEN_FREE_FAMILIES: ReadonlySet<StrictRouteFamily> = new Set(['opencode-anonymous-free', 'cloudflare-workers-ai']);
 export function isProvenFreeFamily(family: StrictRouteFamily | null | undefined): boolean { return !!family && PROVEN_FREE_FAMILIES.has(family); }
 
 export type RouteEvidence = {
   family: StrictRouteFamily; provider: string; endpoint: string; model: string | null;
-  credential: 'anonymous' | 'route-key' | 'provider-local'; cost: 'no-billable-credential' | 'verified-zero' | 'not-claimed';
+  credential: 'anonymous' | 'route-key' | 'provider-local' | 'broker-custody'; cost: 'no-billable-credential' | 'verified-zero' | 'not-claimed' | 'provider-free-hard-cap';
   toolCalling: 'verified' | 'not-claimed'; dataUse: 'provider-may-retain' | 'not-claimed'; policy: string;
 };
 
@@ -538,8 +551,10 @@ export type RouteLaunch = {
   cwd: string | null | undefined; missionDir: string | null | undefined; provider: CodexProviderConfig | null;
   /** R6 (`strictFreeOnly`): this launch must be on a free route. */
   freeOnly: boolean;
+  /** The mission fence of this launch (a route that keeps a credential checks it cannot be read). */
+  fencePolicy?: FencePolicy | null;
 };
-export type RouteDeps = { fetch: RouteFetch; home: () => string; platform: NodeJS.Platform; retainingRoots: () => string };
+export type RouteDeps = { fetch: RouteFetch; home: () => string; platform: NodeJS.Platform; retainingRoots: () => string; cloudflare?: CloudflareRouteDeps };
 const defaultDeps: RouteDeps = { fetch: defaultRouteFetch, home: homedir, platform: process.platform, retainingRoots: () => process.env.TIMON_STRICT_RETAINING_ROUTE_ROOTS ?? '' };
 
 function fail(problems: string[]): void { if (problems.length) refuse(problems[0]!); }
@@ -588,6 +603,11 @@ export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = d
       check();
       const { keyId: _keyId, ...evidence } = await inspectResponsesRoute(endpoint, model, key, deps.fetch);
       return { evidence, witness: check, afterExit: () => checkResponsesSpendAfter(endpoint, key, deps.fetch) };
+    }
+    case 'cloudflare-workers-ai': {
+      // Loaded on use: the route module builds on this one (no load-time cycle).
+      const { productionCloudflareDeps, requireCloudflareRoute } = await import('./strict-cloudflare-route.js');
+      return requireCloudflareRoute(input, deps.cloudflare ?? productionCloudflareDeps(deps));
     }
     case 'codex-openai': {
       const check = () => {

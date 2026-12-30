@@ -154,8 +154,11 @@ test('a mission CLI that ends cleanly keeps the launcher', async (t) => {
 test('the CLI of a mission is started through the launcher on Windows, and its stop ends the job', () => {
   // `agent.ts` is too large to launch from a test: the guard reads the one call that starts a mission's CLI.
   const agent = readFileSync(new URL('../agent.ts', import.meta.url), 'utf8');
-  const call = /const proc = host\.spawn\(launch\.cmd, launch\.args, \{[\s\S]*?\}\) as ChildProcessWithoutNullStreams;/.exec(agent);
-  assert.ok(call, 'the spawn of a mission CLI');
+  // The invariant, not the text around it: exactly one call starts a mission's CLI, and it carries the job.
+  const calls = agent.match(/host\.spawn\(launch\.cmd, launch\.args, \{[\s\S]*?\}\) as ChildProcessWithoutNullStreams;/g) ?? [];
+  assert.equal(calls.length, 1, 'one spawn of a mission CLI');
+  const call = calls;
+  assert.ok(call[0], 'the spawn of a mission CLI');
   assert.match(call[0], /\.\.\.\(jobRun \? \{ jobRun \} : \{\}\)/);
   assert.match(agent, /host\.platform === 'win32' \? await usableJobRun\(/);
   assert.match(agent, /if \(jobRun\) watchJobRunLaunch\(proc\);/);

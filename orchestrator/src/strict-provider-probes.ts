@@ -67,6 +67,7 @@ export function codexResponsesProbe(): LocalProbePolicy { return CODEX_RESPONSES
 /** The dialect each family must run on: a profile on another dialect is not that family. */
 const FAMILY_DIALECT: Readonly<Record<StrictRouteFamily, string>> = {
   'codex-openai': 'codex', 'claude-anthropic': 'claude', 'opencode-anonymous-free': 'opencode', 'codex-responses': 'codex',
+  'cloudflare-workers-ai': 'opencode',
 };
 export function familyDialect(family: StrictRouteFamily): string { return FAMILY_DIALECT[family]; }
 
