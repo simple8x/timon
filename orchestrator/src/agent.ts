@@ -89,7 +89,7 @@ import {
   type SpanState,
 } from './backends/index.js';
 import { ROLE_REGISTRY, getRoleForAgent, withCurrentCloseFlags, type AgentRoleId } from './agent-roles.js';
-import type { InterruptionReason } from './interruption.js';
+import { isFreeRouteStop, type InterruptionReason } from './interruption.js';
 import { assertUsableCwd, CwdUnusableError } from './cwd-check.js';
 import { catalogKeeping, mascotPartCatalog, parseAgentAvatar, parseAgentLook, readAgentAvatar, readAgentLook, type AgentAvatarMode, type AgentLook } from './agent-look.js';
 import { parseAgentDisplayName, readAgentDisplayName } from './agent-display-name.js';
@@ -152,7 +152,7 @@ import { issueMissionApiToken, ownerForSpawn, PLUGIN_OWNER_PREFIX, revokeEarlier
 import { missionEgressEnv } from './egress/service.js';
 import { baseBackendId, isAccountInstanceId, splitBackendInstance } from './backends/instance-id.js';
 import { backendOwnerPlugin, backendTrust, builtinSignInKeys, type BackendTrust } from './backends/registry.js';
-import { DEFAULT_BACKEND_CAPABILITIES } from './backends/types.js';
+import { DEFAULT_BACKEND_CAPABILITIES, type RouteFailureProbe } from './backends/types.js';
 import { cancelMissionElicitations, completeHostRequest, routeHostRequest, withdrawHostRequest } from './elicitations.js';
 import { BUILTIN_DECLARATIONS } from './backends/builtin-declarations.js';
 import { checkDaemonNode, chooseLaunchNode, launchInterpreter, NoTrustedNodeError, withLaunchPath, type DaemonNodeCheck } from './host/launch-path.js';
@@ -368,6 +368,8 @@ export { type AgentConfig, stripProtectedKeys, canonicalAgentName, loadConfig, l
 export type RunningAgent = {
   missionId: string;
   agentName: string;
+  /** That route's negative-only diagnostic (`strict-opencode-quota.ts`): may name a quota, never permit. */
+  observeRouteFailure?: RouteFailureProbe;
   /** The backend CLI's pipes. Absent on a backend with no process
    *  (`Backend.openRemoteSession`), whose session is all there is. */
   proc?: ChildProcessWithoutNullStreams;
@@ -506,6 +508,8 @@ export type RunningAgent = {
   freeRoute?: boolean;
   /** Exact model of this free route launch, not the mutable next-turn choice. */
   freeRouteModel?: string;
+  /** Exactly one terminal result for a failed pinned-free turn. */
+  freeStopResultStored?: boolean;
   /** A steer stopped the running turn to open the next one with its
    *  instruction (`steerMission`). The `result` that closes the stopped turn
    *  publishes `turn_complete` with `outcome: 'cancelled'` and clears it: the
@@ -2439,7 +2443,7 @@ type MissionLaunch = {
   fence: MissionFenceOutcome | null;
   uploadScope: MissionUploadScope | null;
   freeRoute: boolean;
-  observeRouteFailure?: () => string | null;
+  observeRouteFailure?: RouteFailureProbe;
 };
 
 /** The mission's attachments folder, made if missing; `null` when the home refuses it, the fence then leaving it closed. */
@@ -2893,7 +2897,7 @@ async function spawnMissionProcess(
   // The actual resolved executable and the environment it will receive, not a
   // cached doctor verdict or an earlier host's sign-in. This check is local only.
   let routeAfterExit: (() => Promise<string | null>) | undefined;
-  let observeRouteFailure: (() => string | null) | undefined;
+  let observeRouteFailure: RouteFailureProbe | undefined;
   // The free route is imposed on the environment whether or not strict Timon is on.
   if (strictWrite || freeOnly) {
     try {
@@ -3328,6 +3332,7 @@ async function spawnTurn(args: {
   const agent: RunningAgent = {
     missionId, agentName, proc, handle, backend, startedAt: Date.now(),
     ...(launched?.procEnv[MISSION_MARK] ? { leftoverMark: launched.procEnv[MISSION_MARK] } : {}),
+    ...(launched?.observeRouteFailure ? { observeRouteFailure: launched.observeRouteFailure } : {}),
     // A fresh spawn always begins a turn — there's a user message
     // primed into the args/stdin that claude is about to process. A
     // reattached session is mid-turn only if its `result` never came back;
@@ -3487,6 +3492,12 @@ async function spawnTurn(args: {
   });
 
   handle.onExit((exitCode) => {
+    if (agent.freeRoute && agent.turnActive && !deliberateStop(agent.terminationIntent)
+        && !isFreeRouteStop(agent.interruptedBy)) {
+      markFreeRouteStop(agent);
+      processEvent(agent, { type: 'result', payload: { type: 'result', subtype: 'error', is_error: true,
+        error: 'free route process exited during the turn; no replay', total_cost_usd: 0 } });
+    }
     running.delete(missionId);
     // Lets go of the pipes and rejects what the driver still waits for.
     agent.session?.close();
@@ -8008,6 +8019,22 @@ export const sessionPermissionGate: PermissionGate = async (input) => {
  *  dialect feeds (persistence, SSE, spans, usage), then it is left to start.
  *  `remote` is the handle of a backend with no process: the driver's
  *  `host.end` settles it, as a process's exit would. */
+/** Ends a mission on the imposed free route, once: its own reason, persisted before any event
+ * can name a usage limit, the process stopped, no cooldown. The diagnostic only tells an explicit
+ * quota line from an unproven stop; it authorizes nothing. */
+function markFreeRouteStop(agent: RunningAgent): void {
+  if (isFreeRouteStop(agent.interruptedBy ?? null)) return;
+  let explicit = false;
+  try { explicit = agent.observeRouteFailure?.observedFailure?.() === true || !!agent.observeRouteFailure?.(); } catch { /* unreadable: unknown */ }
+  const reason: InterruptionReason = explicit ? 'free_route_quota' : 'free_route_unknown';
+  agent.interruptedBy = reason;
+  agent.rateLimited = false;
+  agent.rateLimitPending = false;
+  dbApi.setMissionInterrupted(agent.missionId, reason);
+  if (!agent.terminationIntent) agent.terminationIntent = 'bounced';
+  try { agent.handle.kill('SIGTERM'); } catch { /* already gone: the exit handler finishes it */ }
+}
+
 /**
  * A stop the daemon chose and that is no failure: a closed task, a Stop, a
  * relaunch, the reaper freeing an idle process, a turn cut from the chat. A
@@ -8054,6 +8081,8 @@ function openMissionSession(
     // mission that finished its work.
     if (deliberateStop(agent.terminationIntent)) return;
     console.warn(`[${backend.name}:${missionId.slice(0, 8)}] session failed: ${message}`);
+    // Before the result is read: its words must not make a quota window of it.
+    if (agent.freeRoute) markFreeRouteStop(agent);
     // The user reads this in the thread: the mission would otherwise end with
     // no word about why.
     emit({
@@ -8185,6 +8214,7 @@ function selfOpenedTurn(agent: RunningAgent, type: string): boolean {
 
 function processEvent(agent: RunningAgent, ev: NormalizedEvent): void {
   const { type, payload } = ev;
+  if (agent.freeRoute && type === 'result' && agent.freeStopResultStored) return;
   // The session driver's `onActivity` already stamped the raw line; this covers a
   // protocol driver, which emits events and has no raw line to report.
   agent.lastOutputAt = Date.now();
@@ -8234,12 +8264,20 @@ function processEvent(agent: RunningAgent, ev: NormalizedEvent): void {
   // `includePending`: a queued request counts here as a pause (the later
   // non-zero exit means "quota pending", not "failure"), while autopsy ignores it.
   const found = bestRateLimit([{ type, payload }], { includePending: true });
+  // The imposed free route (free-only): a failed turn, or any usage-limit signal, ends the
+  // mission with its own reason. Never a backend cooldown (no reopening time is known), never
+  // a fallback, a replay or a respawn. A stop the daemon or a person asked for stays theirs.
+  if (agent.freeRoute && !deliberateStop(agent.terminationIntent)
+    && ((type === 'result' && isFailedResult(payload)) || (found && found.source !== 'text'))) {
+    markFreeRouteStop(agent);
+    if (type === 'result') agent.freeStopResultStored = true;
+  }
   // The text of a remote agent's failed run is what ITS machine said about its
   // own upstream (an expired login answers "HTTP 429"): it says nothing of the
   // quota of an account Timon holds, and reading it as one sidelined the whole
   // backend and moved the conversation onto a local model (issue #598). The
   // run's failure stays in the thread as it is. A structured signal still counts.
-  const rl = found?.source === 'text' && agent.backend.openRemoteSession ? null : found;
+  const rl = agent.freeRoute ? null : found?.source === 'text' && agent.backend.openRemoteSession ? null : found;
   if (rl) {
     // `rateLimited` stays true for BOTH families: it is the flag that keeps the
     // mission out of the replayable `crash` family. Lose it on a 402 and the
@@ -8458,8 +8496,9 @@ function processEvent(agent: RunningAgent, ev: NormalizedEvent): void {
     // carrying no rate-limit signal.
     // A dropped turn proves nothing either, and clearing here undid at once the
     // cooldown the breaker had just set for it.
-    if (!agent.rateLimited && !sterile && !requestRefused && !transient) {
-      clearBackendCooldown(agent.backend.name, modelOfAgent(agent));
+    // A stopped free route is not a successful turn: its reason stays, and no cooldown was set.
+    if (!agent.rateLimited && !sterile && !requestRefused && !transient && !isFreeRouteStop(agent.interruptedBy ?? null)) {
+      if (!agent.freeRoute) clearBackendCooldown(agent.backend.name, modelOfAgent(agent));
       dbApi.setMissionInterrupted(agent.missionId, null);
     }
     if (steered) {

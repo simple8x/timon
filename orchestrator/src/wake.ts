@@ -1530,7 +1530,7 @@ function expireBlockedRecaps(taskIds: ReadonlySet<string>): number {
 export function requeueRecentSystemDeaths(now: number = Date.now()): number {
   const requeued = new Set<string>();
   for (const t of dbApi.listTasks('BLOCKED')) {
-    if (isMirrorTask(t) || !diedOfSystemCause(t)) continue;
+    if (isMirrorTask(t) || !diedOfSystemCause(t) || t.free_only === 1) continue;
     const reason = toInterruptionReason(t.interrupted_reason);
     if (!reason || !isRequeueableInterruption(reason)) continue;
     if (now - systemDeathAt(t) >= BOOT_REQUEUE_MAX_AGE_MS) continue;

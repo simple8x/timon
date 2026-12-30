@@ -74,3 +74,14 @@ test('read cap and observed truncation fail unknown; no stale or raw body is ret
   }finally{f.close();}
  }
 });
+
+test('observed negative diagnostic survives closing FDs but is reset on a new turn',options,()=>{
+ const f=fixture();
+ try{
+  f.begin();writeFileSync(join(f.log,'new.log'),marker);
+  assert.match(f.probe()!,/free usage limit reached/);
+  f.probe.endTurn!();assert.equal(f.probe(),null);
+  assert.equal(f.probe.observedFailure!(),true);
+  f.begin();assert.equal(f.probe.observedFailure!(),false);assert.equal(f.probe(),null);
+ }finally{f.close();}
+});

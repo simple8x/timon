@@ -246,7 +246,7 @@ export function opencodeArgsProblems(args: readonly string[]): string[] {
 /** A daemon one-shot (summary, dreaming, title…) under free-only on opencode: the same
  * anonymous route, in a throwaway home, every tool denied. Returns the cleanup. */
 export function applyOpencodeOneShotRoute(env: NodeJS.ProcessEnv, model: string | null | undefined, args: readonly string[], cwd: string | null | undefined,
-  deps: Pick<RouteDeps, 'home' | 'platform' | 'retainingRoots'> = defaultDeps): () => void {
+  deps: Pick<RouteDeps, 'home' | 'platform' | 'retainingRoots'> = defaultDeps): (() => void) & { observeFailure: RouteFailureProbe } {
   const bound = opencodeStrictModel(model);
   fail(opencodeHostProblems(deps.home(), deps.platform));
   requireRetainingRouteAllowed(cwd, deps.retainingRoots());
@@ -259,7 +259,8 @@ export function applyOpencodeOneShotRoute(env: NodeJS.ProcessEnv, model: string 
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...JSON.parse(env.OPENCODE_CONFIG_CONTENT!), permission: { '*': 'deny', invalid: 'allow' } });
     const problems = [...opencodeHomeProblems(home), ...opencodeEnvProblems(env, bound, home).filter((p) => !p.startsWith('OPENCODE_CONFIG_CONTENT'))];
     fail(problems);
-    return cleanup;
+    const observeFailure = createOpenCodeQuotaProbe(home, OPENCODE_ROUTE.provider);
+    return Object.assign(() => { observeFailure.endTurn?.(); cleanup(); }, { observeFailure });
   } catch (error) { cleanup(); throw error; }
 }
 

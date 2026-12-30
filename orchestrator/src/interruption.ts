@@ -36,6 +36,12 @@ export const INTERRUPTION_REASONS = [
   'token_budget',
   'crash',
   'unknown',
+  // An imposed free route (free-only) stopped its turn. Two values only to keep the
+  // diagnostic durable: the agent's own log for this launch said its free usage limit
+  // was reached, or no cause is proven (silence, refusal, exit). Neither is a quota
+  // window Timon knows, an HTTP status, or a permission to replay or fall back.
+  'free_route_quota',
+  'free_route_unknown',
 ] as const;
 
 export type InterruptionReason = (typeof INTERRUPTION_REASONS)[number];
@@ -49,7 +55,17 @@ export function toInterruptionReason(v: unknown): InterruptionReason | null {
   return isInterruptionReason(v) ? v : null;
 }
 
+/** Free-route stops end the task BLOCKED: no requeue, no fallback, no cooldown, no boot replay. */
+export function isFreeRouteStop(reason: InterruptionReason | null | undefined): boolean {
+  return reason === 'free_route_quota' || reason === 'free_route_unknown';
+}
+
 const LABELS: Record<InterruptionReason, string> = {
+  free_route_quota: 'the imposed free route stopped its turn: the agent\'s own log for this launch says its '
+    + 'free usage limit was reached (a diagnostic, not an HTTP status; no reopening time is known). '
+    + 'Not replayed, no fallback, no cooldown: restarting is a human decision',
+  free_route_unknown: 'the imposed free route stopped its turn with no proven cause (silence, refusal or exit; '
+    + 'not a quota Timon could prove). Not replayed, no fallback, no cooldown: restarting is a human decision',
   rate_limit: 'account usage limit reached',
   // Distinct from `rate_limit`, and not as a nuance: a quota window reopens on
   // its own, an empty balance does not. Conflating them wrote "quota reopens at
@@ -292,5 +308,5 @@ export function triggersBackendFallback(reason: InterruptionReason): boolean {
  * exhaust every task of the series), and `stopped`, which a human chose.
  */
 export function countsTowardCrashLoop(reason: InterruptionReason): boolean {
-  return !triggersBackendFallback(reason) && reason !== 'stopped' && reason !== 'request_refused';
+  return !triggersBackendFallback(reason) && reason !== 'stopped' && reason !== 'request_refused' && !isFreeRouteStop(reason);
 }

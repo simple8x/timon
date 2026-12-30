@@ -27,7 +27,7 @@ export function createOpenCodeQuotaProbe(home:string,providerDirectory:string):R
   const initial=lstatSync(data,{bigint:true});
   if(!initial.isDirectory())throw new Error('strict provider data directory missing');
   let root:number|undefined, log:number|undefined, file:number|undefined, filename:string|undefined;
-  let offset=0n, highWater=0n, invalid=false;
+  let offset=0n, highWater=0n, invalid=false, observed=false;
   const endTurn=():void=>{
     for(const fd of [file,log,root])if(fd!==undefined)try{closeSync(fd);}catch{/* already closed */}
     root=log=file=undefined;filename=undefined;offset=highWater=0n;invalid=false;
@@ -86,12 +86,14 @@ export function createOpenCodeQuotaProbe(home:string,providerDirectory:string):R
       const n=readSync(file,bytes,0,bytes.length,offset);
       if(n!==bytes.length)return null;
       const lines=bytes.toString('utf8').split('\n');lines.pop(); // only a complete line
-      return lines.some(quotaLine)?QUOTA:null;
+      if(lines.some(quotaLine)){observed=true;return QUOTA;}
+      return null;
     }catch{invalid=true;return null;}
     finally{if(check!==undefined)closeSync(check);}
   };
   probe.beginTurn=()=>{
     endTurn();
+    observed=false;
     try{
       root=openSync(data,DIR_FLAGS);
       // Reuse before the turn began cannot be proven on a filesystem without
@@ -101,5 +103,6 @@ export function createOpenCodeQuotaProbe(home:string,providerDirectory:string):R
     }catch{invalid=true;}
   };
   probe.endTurn=endTurn;
+  probe.observedFailure=()=>observed;
   return probe;
 }

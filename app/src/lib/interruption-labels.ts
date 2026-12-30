@@ -30,6 +30,8 @@ export const INTERRUPTION_REASONS = [
   'token_budget',
   'crash',
   'unknown',
+  'free_route_quota',
+  'free_route_unknown',
 ] as const;
 
 export type InterruptionReason = (typeof INTERRUPTION_REASONS)[number];
@@ -52,6 +54,8 @@ export const INTERRUPTION_LABEL_KEYS: Record<InterruptionReason, string> = {
   // Explicit, and above all NOT empty: a missing cause reads as a business
   // block set by the agent, which it is not.
   unknown: 'kanbanPage.interruptionUnknown',
+  free_route_quota: 'kanbanPage.interruptionFreeRouteQuota',
+  free_route_unknown: 'kanbanPage.interruptionFreeRouteUnknown',
 };
 
 /** The system death cause, as a sentence for the reader who doesn't know the

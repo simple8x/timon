@@ -206,6 +206,8 @@ export type ImageAttachment = { media_type: string; data: string };
 export type RouteFailureProbe = (() => string | null) & {
   beginTurn?: () => void;
   endTurn?: () => void;
+  /** The current/just-ended turn observed an explicit negative diagnostic. */
+  observedFailure?: () => boolean;
 };
 
 export type BuildSpawnOpts = {

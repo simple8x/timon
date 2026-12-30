@@ -53,6 +53,7 @@ import { taskDepsGate } from './task-deps-gate.js';
 import {
   describeInterruption,
   interruptionMessage,
+  isFreeRouteStop,
   QUOTA_REOPEN_MARGIN_MS,
   requeueBackoffMs,
   toInterruptionReason,
@@ -2904,6 +2905,13 @@ function qualifyMissionDeath(
   missionId: string,
   guessed: InterruptionReason,
 ): QualifiedDeath {
+  const mission = dbApi.getMission(missionId);
+  const persisted = toInterruptionReason(mission?.interrupted_reason);
+  if (isFreeRouteStop(persisted)) return { reason: persisted!, detail: undefined, quotaResetsAt: null };
+  if (isFreeRouteStop(guessed)) return { reason: guessed, detail: undefined, quotaResetsAt: null };
+  if (mission?.free_only === 1 && ['crash', 'timeout', 'unknown', 'rate_limit', 'exhausted', 'backend_unavailable', 'overloaded'].includes(guessed)) {
+    return { reason: 'free_route_unknown', detail: undefined, quotaResetsAt: null };
+  }
   const signal = dbApi.detectMissionDeathSignal(missionId);
   const quota = signal?.reason === 'rate_limit' ? signal : undefined;
   let backend: string | null | undefined;
@@ -3354,7 +3362,7 @@ export function requeueBackendBlockedTasks(now = Date.now()): number {
   let requeued = 0;
   for (const task of dbApi.listTasks('BLOCKED')) {
     const reason = toInterruptionReason(task.interrupted_reason);
-    if (!reason || !triggersBackendFallback(reason) || isMirrorTask(task)) continue;
+    if (!reason || !triggersBackendFallback(reason) || isMirrorTask(task) || task.free_only === 1) continue;
     const attempts = backendRequeues.get(task.id) ?? 0;
     const reopensAt = task.quota_resets_at ?? null;
     const reopened = reopensAt !== null && now >= reopensAt + QUOTA_REOPEN_MARGIN_MS;

@@ -1372,6 +1372,8 @@
     "interruptionTokenBudget": "mission stopped: the mission reached its token budget",
     "interruptionCrash": "mission killed: unexpected stop",
     "interruptionUnknown": "mission killed: undetermined cause (no usable signal)",
+    "interruptionFreeRouteQuota": "free route stopped: quota reported; no automatic retry",
+    "interruptionFreeRouteUnknown": "free route stopped: cause unknown; no automatic retry",
     "interruptionDefault": "mission interrupted",
     "runBy": {
       "assigned": "assigned to {named}",

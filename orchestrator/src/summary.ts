@@ -565,12 +565,14 @@ async function runOneShot(
   let spec: SpawnResult;
   let env: NodeJS.ProcessEnv;
   let witness: (() => void) | null = null;
+  let observeRouteFailure: ReturnType<typeof applyOpencodeOneShotRoute>['observeFailure'] | undefined;
   try {
     spec = await buildSealedSpawn(backend, spawnOpts, seal);
     env = { ...systemEnv(), ...(spec.env ?? {}) };
     if (freeOnly) {
       env = anonymousFreeProcessEnv(env);
       const cleanup = applyOpencodeOneShotRoute(env, model, spec.args, minimalCfg.cwd);
+      observeRouteFailure = cleanup.observeFailure;
       const previous = release;
       release = () => { previous(); cleanup(); };
       // The file checked is the file started.
@@ -586,7 +588,7 @@ async function runOneShot(
   // waited for one until the timeout (TIM-0129). Its own driver runs the one-shot instead.
   if (backend.openSession) {
     return runSessionOneShot({
-      backend, spawnOpts: freeOnly ? { ...spawnOpts, requirePinnedModel: true } : spawnOpts, spec, release, timeoutMs,
+      backend, spawnOpts: freeOnly ? { ...spawnOpts, requirePinnedModel: true, observeRouteFailure } : spawnOpts, spec, release, timeoutMs,
       env,
       openTimeoutMs: settingNum('TIMON_SESSION_ONE_SHOT_OPEN_MS'),
     });

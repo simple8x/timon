@@ -71,6 +71,7 @@ import {
   BACKEND_FALLBACK_REASONS,
   countsTowardCrashLoop,
   describeExhaustedRequeues,
+  isFreeRouteStop,
   isRequeueableInterruption,
   requeueBackoffMs,
   toInterruptionReason,
@@ -9072,6 +9073,19 @@ export const dbApi = {
     db.prepare(`DELETE FROM approval_rules WHERE scope = 'session' AND mission_id = ?`).run(id);
     // An ended mission has nothing left to reattach.
     deleteRemoteResumeStmt.run(id);
+    // A stop of the imposed free route was decided with the launch in sight and stays: the
+    // events may well name a usage limit in words, which must not turn it into a quota window
+    // with a cooldown, a fallback or a replay (nor may a boot sweep's guess).
+    const prior = getMissionStmt.get(id) as MissionRow | undefined;
+    const persisted = toInterruptionReason(prior?.interrupted_reason);
+    const stopped = isFreeRouteStop(persisted) ? persisted : isFreeRouteStop(reason) ? reason
+      : prior?.free_only === 1 && status !== 'completed' && (reason === 'crash' || reason === 'timeout' || reason === 'unknown')
+        ? 'free_route_unknown' : null;
+    if (stopped) {
+      setMissionInterruptedStmt.run(stopped, id);
+      finishMissionStmt.run(status, Date.now(), exitCode, stopped, id);
+      return closeSpans(stopped);
+    }
     const signal = dbApi.detectMissionDeathSignal(id);
     if (signal) {
       // DRY write (no COALESCE): the events

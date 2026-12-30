@@ -2493,6 +2493,7 @@
         "readOnlyTools?": "boolean | undefined",
         "agentCommand?": "boolean | undefined",
         "requirePinnedModel?": "boolean | undefined",
+        "observeRouteFailure?": "RouteFailureProbe | undefined",
         "oneShot?": "boolean | undefined",
         "userContext?": "boolean | undefined",
         "minimalContext?": "boolean | undefined",
