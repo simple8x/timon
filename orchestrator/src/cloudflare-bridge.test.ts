@@ -238,9 +238,9 @@ test('B31-T02 duplicate JSON key: refused locally, no admission asked, zero send
 
 test('B31-T02 canonical JSON equals AIOS canonical() (python json.dumps sort_keys, ensure_ascii)', (t) => {
   const py = spawnSync('python3', ['-c', 'import json,sys;v=json.loads(sys.stdin.read());print(json.dumps(v,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False),end="")'], {
-    input: JSON.stringify([{ b: 1, a: 'é\u007f\u0001\n"\\/', z: [null, true, false, -3, 'π😀'], A: {}, aa: 'x' }, 'ü', 9007199254740991]) });
+    input: JSON.stringify([{ b: 1, a: '\u00e9\u007f\u0001\n"\\/', z: [null, true, false, -3, 'π😀'], A: {}, aa: 'x' }, '\u00fc', 9007199254740991]) });
   if (py.status !== 0) { t.skip('NOT RUN: python3 unavailable'); return; }
-  assert.equal(canonicalJson([{ b: 1, a: 'é\u007f\u0001\n"\\/', z: [null, true, false, -3, 'π😀'], A: {}, aa: 'x' }, 'ü', 9007199254740991]), py.stdout.toString());
+  assert.equal(canonicalJson([{ b: 1, a: '\u00e9\u007f\u0001\n"\\/', z: [null, true, false, -3, 'π😀'], A: {}, aa: 'x' }, '\u00fc', 9007199254740991]), py.stdout.toString());
   assert.throws(() => canonicalJson({ x: 1.5 }));
   assert.throws(() => canonicalJson('\ud800'));
 });
