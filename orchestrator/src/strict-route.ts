@@ -30,6 +30,7 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative } from 'node:path';
 import { MissionPreflightRefusedError } from './resources.js';
 import { createOpenCodeQuotaProbe } from './strict-opencode-quota.js';
+import type { RouteFailureProbe } from './backends/types.js';
 
 export type StrictRouteFamily = 'codex-openai' | 'claude-anthropic' | 'opencode-anonymous-free' | 'codex-responses';
 
@@ -544,7 +545,7 @@ function fail(problems: string[]): void { if (problems.length) refuse(problems[0
 
 /** R1-R4 at launch. Mutates `env` only for opencode (the route Timon imposes).
  * Returns the evidence and R5's synchronous re-check. */
-export type RouteGrant = { evidence: RouteEvidence; witness: () => void; afterExit?: () => Promise<string | null>; observeFailure?: () => string | null };
+export type RouteGrant = { evidence: RouteEvidence; witness: () => void; afterExit?: () => Promise<string | null>; observeFailure?: RouteFailureProbe };
 export async function requireStrictRoute(input: RouteLaunch, deps: RouteDeps = defaultDeps): Promise<RouteGrant> {
   if (input.freeOnly !== false && !isProvenFreeFamily(input.family)) {
     refuse('this mission is free-only: only a route whose zero cost is proven before each request is taken (none available = blocked)');

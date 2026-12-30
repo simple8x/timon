@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -823,4 +823,37 @@ test('unavailable route diagnostic does not invent a quota result or crash the d
   await driver.start();events.length=0;
   await driver.prompt('hello');
   assert.equal(result(events).is_error,false);
+});
+
+test('pinned silence with cooperative cancel and end_turn is an error, closes and never accepts next prompt', async()=>{
+ const {driver,events}=launch({model:'a',requirePinnedModel:true,turnIdleTimeoutMs:40,cancelGraceMs:100});
+ await driver.start();events.length=0;
+ await assert.rejects(driver.prompt('silent-end-turn'),/produced nothing for too long/);
+ assert.equal(events.filter(e=>e.type==='result').length,0);
+ await assert.rejects(()=>driver.prompt('hello'),/closed|did not stop/);
+});
+
+test('pinned turn drops delayed output outside a completed prompt',async()=>{
+ const {driver,events}=launch({model:'a',requirePinnedModel:true});
+ await driver.start();events.length=0;
+ await driver.prompt('late-after-result');
+ await new Promise(r=>setTimeout(r,100));
+ assert.equal(events.some(e=>JSON.stringify(e.payload).includes('LATE-OUTPUT')),false);
+});
+
+test('actual per-turn log probe and fake ACP pipes stop a live quota turn without a driver success', {skip:process.platform!=='linux'}, async()=>{
+ const {createOpenCodeQuotaProbe}=await import('../../strict-opencode-quota.js');
+ const home=mkdtempSync(join(tmpdir(),'timon-quota-acp-'));
+ const log=join(home,'data','opencode','log');mkdirSync(log,{recursive:true});
+ const path=join(log,'provider.log');writeFileSync(path,'ERROR 2026-12-30T00:53:40Z free usage limit reached\n');
+ const observeRouteFailure=createOpenCodeQuotaProbe(home,'opencode');
+ try{
+   const {driver,events}=launch({model:'a',requirePinnedModel:true,observeRouteFailure,routeFailurePollMs:10,
+      turnIdleTimeoutMs:1_000,env:{FAKE_ACP_QUOTA_LOG:path}});
+   await driver.start();events.length=0;
+   await assert.rejects(driver.prompt('quota-log'),/free usage limit reached/);
+   assert.equal(events.filter(e=>e.type==='result').length,0);
+   await assert.rejects(()=>driver.prompt('hello'),/closed|did not stop/);
+   assert.equal(observeRouteFailure(),null,'turn observer FDs closed');
+ }finally{observeRouteFailure.endTurn?.();rmSync(home,{recursive:true,force:true});}
 });

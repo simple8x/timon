@@ -201,6 +201,13 @@ export type HostRequestAnswer = {
  *  so both initial and resume are covered). */
 export type ImageAttachment = { media_type: string; data: string };
 
+/** Negative-only route diagnostic. A real file observer owns its FDs only
+ * for the current prompt; simple tests/callbacks need no lifecycle hooks. */
+export type RouteFailureProbe = (() => string | null) & {
+  beginTurn?: () => void;
+  endTurn?: () => void;
+};
+
 export type BuildSpawnOpts = {
   agentName: string;
   systemPrompt: string;
@@ -255,7 +262,7 @@ export type BuildSpawnOpts = {
    * before the first prompt; ordinary ACP sessions keep their old behaviour. */
   requirePinnedModel?: boolean;
   /** Internal negative-only route diagnostic, fresh per process; never serialized or a retry permission. */
-  observeRouteFailure?: () => string | null;
+  observeRouteFailure?: RouteFailureProbe;
   /** This launch is one of the daemon's own one-shot prompts (summary,
    *  compaction, title, memory pass: `summary.ts`), whose input may carry text
    *  a third party wrote. A provider whose agent arbitrates its own tool uses

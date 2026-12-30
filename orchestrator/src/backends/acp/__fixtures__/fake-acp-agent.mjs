@@ -56,6 +56,7 @@
  * opencode, which leaves the `effort` option out for a model with no variants.
  */
 import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
 
 const out = (obj) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...obj })}\n`);
 const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
@@ -277,6 +278,17 @@ async function prompt(id, sessionId, text) {
       await new Promise((resolve) => setTimeout(resolve, 1500));
       chunk(sessionId, 'final fragment');
       return out({ id, result: { stopReason: 'end_turn' } });
+    case 'quota-log':
+      appendFileSync(process.env.FAKE_ACP_QUOTA_LOG, 'ERROR 2026-12-30T00:53:46.724Z free usage limit reached\n');
+      await cancelled;
+      return out({ id, result: { stopReason: 'end_turn' } });
+    case 'silent-end-turn':
+      await cancelled;
+      out({ id, result: { stopReason: 'end_turn' } });
+      return setTimeout(() => chunk(sessionId, 'LATE-OUTPUT'), 20);
+    case 'late-after-result':
+      out({ id, result: { stopReason: 'end_turn' } });
+      return setTimeout(() => chunk(sessionId, 'LATE-OUTPUT'), 20);
     case 'hang':
       return undefined;
     case 'die':

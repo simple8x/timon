@@ -21,7 +21,7 @@
 
 import type {
   ImageAttachment, NormalizedEvent, PermissionDecision, PermissionRequest, SessionCapabilities, SessionHost,
-  SessionInfo, SessionDriver, SessionStdio, TurnOutcome,
+  SessionInfo, SessionDriver, SessionStdio, TurnOutcome, RouteFailureProbe,
 } from '../types.js';
 import {
   AcpRpcError, AcpTransport, AcpTransportError,
@@ -65,7 +65,7 @@ export type AcpDriverOptions = {
   /** The daemon imposed the anonymous route. Refuse a missing, refused or unconfirmed model. */
   requirePinnedModel?: boolean;
   /** Negative-only local diagnostic from the pinned route. Never used to authorize a prompt. */
-  observeRouteFailure?: () => string | null;
+  observeRouteFailure?: RouteFailureProbe;
   routeFailurePollMs?: number;
   /** Thinking level to select once the model is, or null/absent for the
    *  model's own default. */
@@ -752,8 +752,9 @@ export class AcpSessionDriver implements SessionDriver {
       try { return routeProbe(); } catch { return null; }
     } : undefined;
     // This is an already-refused route, not a retry permission.
+    try { routeProbe?.beginTurn?.(); } catch { /* unavailable diagnostic remains unknown */ }
     const before = probe?.();
-    if (before) { this.close(); throw new Error(before); }
+    if (before) { try { routeProbe?.endTurn?.(); } catch { /* diagnostic only */ } this.close(); throw new Error(before); }
     const blocks = this.buildPrompt(text, images);
     this.mapper.beginTurn();
     let force!: () => void;
@@ -782,10 +783,10 @@ export class AcpSessionDriver implements SessionDriver {
       const won = await Promise.race([reply, forced]);
       // A provider reply arriving at the same time as an explicit refusal
       // cannot turn the refusal into a success. Runner owns one failure result.
-      if (!turn.cancelled && probe) turn.routeFailure = probe() ?? turn.routeFailure;
-      if (turn.routeFailure) {
+      if ((!turn.cancelled || turn.timedOut) && probe) turn.routeFailure = probe() ?? turn.routeFailure;
+      if (turn.routeFailure || (this.opts.requirePinnedModel && turn.timedOut)) {
         this.stuck = true;
-        throw new AcpTransportError('protocol', turn.routeFailure);
+        throw new AcpTransportError('protocol', turn.routeFailure ?? this.timeoutMessage());
       }
       if (won === 'forced') {
         this.stuck = true;
@@ -802,14 +803,14 @@ export class AcpSessionDriver implements SessionDriver {
         return { stopReason: 'cancelled' };
       }
       this.emit(this.mapper.finishTurn({
-        stopReason: this.pinnedModelViolation ? 'error' : won.stopReason,
+        stopReason: this.pinnedModelViolation || turn.timedOut ? 'error' : won.stopReason,
         usage: won.usage,
         ...(this.pinnedModelViolation ? { error: this.pinnedModelViolation } : (turn.timedOut ? { error: this.timeoutMessage() } : {})),
       }));
-      return { stopReason: this.pinnedModelViolation ? 'error' : won.stopReason };
+      return { stopReason: this.pinnedModelViolation || turn.timedOut ? 'error' : won.stopReason };
     } catch (err) {
-      if (!turn.cancelled && probe) turn.routeFailure = probe() ?? turn.routeFailure;
-      if (turn.routeFailure) this.stuck = true;
+      if ((!turn.cancelled || turn.timedOut) && probe) turn.routeFailure = probe() ?? turn.routeFailure;
+      if (turn.routeFailure || (this.opts.requirePinnedModel && turn.timedOut)) this.stuck = true;
       const message = turn.routeFailure ?? this.pinnedModelViolation ?? describe(err);
       if (this.opts.requirePinnedModel && this.stuck && (turn.timedOut || this.pinnedModelViolation || turn.routeFailure) && !this.closed) {
         this.close();
@@ -881,7 +882,10 @@ export class AcpSessionDriver implements SessionDriver {
     if (turn.idleTimer) clearTimeout(turn.idleTimer);
     if (turn.graceTimer) clearTimeout(turn.graceTimer);
     if (turn.routeTimer) clearInterval(turn.routeTimer);
-    if (this.turn === turn) this.turn = null;
+    if (this.turn === turn) {
+      this.turn = null;
+      if (this.opts.requirePinnedModel) try { this.opts.observeRouteFailure?.endTurn?.(); } catch { /* diagnostic only */ }
+    }
   }
 
   /** Restarts the silence timer. Paused while a card waits on a human: that is
@@ -927,12 +931,16 @@ export class AcpSessionDriver implements SessionDriver {
         if (this.turn && !this.turn.cancelled) this.stop(this.turn);
       }
     }
+    // A pinned provider cannot emit tool/message/usage output after STOP or
+    // outside a live prompt. Keep the model-drift check above even when idle.
+    if (this.opts.requirePinnedModel && (!this.turn || this.turn.cancelled)) return;
     this.armIdle();
     this.emit(this.mapper.update(params));
   }
 
   private async onPermission(req: AcpPermissionRequest, signal: AbortSignal): Promise<AcpPermissionResponse> {
-    if (this.pinnedModelViolation || (this.sessionId !== null && req.sessionId !== this.sessionId)) return { outcome: 'cancelled' };
+    if (this.pinnedModelViolation || (this.opts.requirePinnedModel && (!this.turn || this.turn.cancelled))
+        || (this.sessionId !== null && req.sessionId !== this.sessionId)) return { outcome: 'cancelled' };
     this.pendingPermissions += 1;
     this.armIdle();
     try {

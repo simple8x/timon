@@ -21,7 +21,7 @@
  *
  * The driver never touches the process: the runner owns it and kills it.
  */
-import type { ImageAttachment, SessionHost, SessionInfo, SessionDriver, SessionStdio, TurnOutcome } from '../types.js';
+import type { ImageAttachment, SessionHost, SessionInfo, SessionDriver, SessionStdio, TurnOutcome, RouteFailureProbe } from '../types.js';
 import type { AcpTransport, AcpSessionMcpServer, AcpRecord } from './transport.js';
 import type { AcpSignIn } from './auth.js';
 import type { AcpExtensionHandler } from './extensions.js';
@@ -38,6 +38,8 @@ export type AcpDriverOptions = {
     model: string | null;
     /** The daemon imposed the anonymous route. Refuse a missing, refused or unconfirmed model. */
     requirePinnedModel?: boolean;
+    observeRouteFailure?: RouteFailureProbe;
+    routeFailurePollMs?: number;
     /** Thinking level to select once the model is, or null/absent for the
      *  model's own default. */
     reasoningEffort?: string | null;

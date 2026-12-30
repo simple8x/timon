@@ -193,6 +193,11 @@ export type ImageAttachment = {
     media_type: string;
     data: string;
 };
+/** Negative-only route diagnostic; active-turn resources are optional. */
+export type RouteFailureProbe = (() => string | null) & {
+    beginTurn?: () => void;
+    endTurn?: () => void;
+};
 export type BuildSpawnOpts = {
     agentName: string;
     systemPrompt: string;
@@ -249,6 +254,7 @@ export type BuildSpawnOpts = {
      * free route on this process. The ACP driver must confirm the exact model
      * before the first prompt; ordinary ACP sessions keep their old behaviour. */
     requirePinnedModel?: boolean;
+    observeRouteFailure?: RouteFailureProbe;
     /** This launch is one of the daemon's own one-shot prompts (summary,
      *  compaction, title, memory pass), whose input may carry text
      *  a third party wrote. A provider whose agent arbitrates its own tool uses

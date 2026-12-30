@@ -390,6 +390,7 @@ test('anonymous route hands the observer only its own fresh log tree, old launch
   try {
     const env:NodeJS.ProcessEnv={};
     const first=await requireStrictRoute({family:'opencode-anonymous-free',provider:null,model:'opencode/free',env,args:['acp'],cwd:dir,missionDir:dir,freeOnly:true},deps(home,dir));
+    first.observeFailure?.beginTurn?.();
     assert.equal(first.observeFailure?.(),null);
     const log=join(env.XDG_DATA_HOME!,'opencode','log');mkdirSync(log,{recursive:true});
     writeFileSync(join(log,'provider.log'),'ERROR 2026-12-30T00:53:46.724Z free usage limit reached\n');
@@ -397,5 +398,6 @@ test('anonymous route hands the observer only its own fresh log tree, old launch
     const second=await requireStrictRoute({family:'opencode-anonymous-free',provider:null,model:'opencode/free',env,args:['acp'],cwd:dir,missionDir:dir,freeOnly:true},deps(home,dir));
     assert.equal(first.observeFailure!(),null);
     assert.equal(second.observeFailure!(),null);
+    first.observeFailure?.endTurn?.(); second.observeFailure?.endTurn?.();
   } finally {rmSync(dir,{recursive:true,force:true});rmSync(home,{recursive:true,force:true});}
 });
