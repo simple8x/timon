@@ -59,6 +59,9 @@ const TRANSIENT_TEXT = new RegExp([
  */
 export function classifyTurnFailure(input: TurnFailureInput): TurnFailureClass {
   if (input.interrupted || input.rateLimited || input.authFailed) return 'fatal';
+  // Explicit free quota refusal is fatal even if the client already retried
+  // or presents a conflicting transport status; never replay it.
+  if (/\bfree usage limit reached\b/i.test(input.error)) return 'fatal';
   const status = input.apiErrorStatus;
   if (typeof status === 'number') {
     if (FATAL_STATUS.has(status) || status === 429) return 'fatal';

@@ -70,3 +70,9 @@ test('the replay prompt never repeats the request, and the final answer names bo
     cause: 'x', provider_retries: 1, provider_max: null, timon_retries: 0, timon_max: 3,
   }), /after 1 provider retry — retry later/);
 });
+
+test('explicit free quota log refusal cannot be replayed after provider retries or conflicting transient status', () => {
+  for (const apiErrorStatus of [undefined,503,408]) {
+    assert.equal(classifyTurnFailure({...base,error:'free usage limit reached (provider log; no retry)',providerRetries:3,apiErrorStatus}),'fatal');
+  }
+});

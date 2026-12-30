@@ -2439,6 +2439,7 @@ type MissionLaunch = {
   fence: MissionFenceOutcome | null;
   uploadScope: MissionUploadScope | null;
   freeRoute: boolean;
+  observeRouteFailure?: () => string | null;
 };
 
 /** The mission's attachments folder, made if missing; `null` when the home refuses it, the fence then leaving it closed. */
@@ -2892,6 +2893,7 @@ async function spawnMissionProcess(
   // The actual resolved executable and the environment it will receive, not a
   // cached doctor verdict or an earlier host's sign-in. This check is local only.
   let routeAfterExit: (() => Promise<string | null>) | undefined;
+  let observeRouteFailure: (() => string | null) | undefined;
   // The free route is imposed on the environment whether or not strict Timon is on.
   if (strictWrite || freeOnly) {
     try {
@@ -2919,6 +2921,7 @@ async function spawnMissionProcess(
         route.witness();
       }
       routeAfterExit = route.afterExit;
+      if (freeOnly) observeRouteFailure = route.observeFailure;
       const e = route.evidence;
       process.stderr.write(`[strict-route:${missionId.slice(0, 8)}] ${e.family} provider=${e.provider} endpoint=${e.endpoint} model=${e.model ?? 'default'} credential=${e.credential} cost=${e.cost} tools=${e.toolCalling} policy=${e.policy}\n`);
     } catch (error) { releaseFencePolicy(launch.fence); throw error; }
@@ -2991,7 +2994,7 @@ async function spawnMissionProcess(
       proc.once('error', reject);
     });
   }
-  return { spec, proc, procEnv, missionToken, fence: launch.fence, uploadScope, freeRoute: freeOnly };
+  return { spec, proc, procEnv, missionToken, fence: launch.fence, uploadScope, freeRoute: freeOnly, ...(observeRouteFailure ? { observeRouteFailure } : {}) };
 }
 
 /**
@@ -3422,7 +3425,8 @@ async function spawnTurn(args: {
     const token = launched.missionToken;
     agent.session = openMissionSession(agent, (host) => openProcessSession(definition, {
       io: { stdin: launched.proc.stdin, stdout: launched.proc.stdout },
-      spawn: launched.freeRoute ? { ...spawnOpts, requirePinnedModel: true } : spawnOpts,
+      spawn: launched.freeRoute ? { ...spawnOpts, requirePinnedModel: true,
+        ...(launched.observeRouteFailure ? { observeRouteFailure: launched.observeRouteFailure } : {}) } : spawnOpts,
       host,
       initialStdin: launched.spec.initialStdin,
       onActivity: () => { agent.lastOutputAt = Date.now(); },

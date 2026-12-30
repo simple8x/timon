@@ -283,7 +283,8 @@ export function defineProvider(services: AcpProviderServices, spec: AcpAgentSpec
           cwd: spawn.cfg.cwd ?? process.cwd(),
           systemPrompt: spawn.systemPrompt,
           model: spawn.cfg.model ?? null,
-          ...(spawn.requirePinnedModel === true ? { requirePinnedModel: true } : {}),
+          ...(spawn.requirePinnedModel === true ? { requirePinnedModel: true,
+            ...(spawn.observeRouteFailure ? { observeRouteFailure: spawn.observeRouteFailure } : {}) } : {}),
           reasoningEffort: spawn.cfg.reasoningEffort ?? null,
           sessionMode: sessionModeFor(sessionModes, spawn.cfg.permission_mode),
           // A level changed mid-mission reaches the agent through its own modes, before the next turn: only where

@@ -774,3 +774,53 @@ test('permissionsByAgent adds no guard: an ask that does come is still routed to
   await driver.prompt('perm');
   assert.equal(asks.length, 1);
 });
+
+test('a pinned route reporting quota stops promptly without a second prompt or fake success', async () => {
+  let exhausted = false;
+  const { driver, events } = launch({ model: 'a', requirePinnedModel: true,
+    observeRouteFailure: () => exhausted ? 'free usage limit reached (provider log; no retry)' : null,
+    routeFailurePollMs: 10, turnIdleTimeoutMs: 1_000, cancelGraceMs: 500 });
+  await driver.start();
+  events.length=0;
+  const started=Date.now();
+  const turn=driver.prompt('hang');
+  setTimeout(() => { exhausted = true; }, 25);
+  await assert.rejects(turn, /free usage limit reached/);
+  assert.ok(Date.now()-started<500);
+  assert.equal(events.filter(e=>e.type==='result').length,0, 'runner owns single failure result');
+  await assert.rejects(() => driver.prompt('hello'), /closed|did not stop/);
+});
+
+test('a quota refusal already reported prevents the next prompt before transport send', async () => {
+  const { driver, events }=launch({model:'a',requirePinnedModel:true,observeRouteFailure:()=> 'free usage limit reached (provider log; no retry)'});
+  await driver.start();
+  events.length=0;
+  await assert.rejects(()=>driver.prompt('hello'), /free usage limit reached/);
+  assert.equal(events.filter(e=>e.type==='result').length,0);
+  await assert.rejects(()=>driver.prompt('hello'), /closed/);
+});
+
+test('ordinary non-pinned ACP routes keep their prior behavior and do not read route diagnostics', async () => {
+  let reads=0;
+  const {driver,events}=launch({observeRouteFailure:()=>{reads++;return 'free usage limit reached';}});
+  await driver.start();events.length=0;
+  await driver.prompt('hello');
+  assert.equal(reads,0); assert.equal(result(events).is_error,false);
+});
+
+test('explicit route failure concurrent with terminal success wins, never a false result', async () => {
+  let scans=0;
+  const {driver,events}=launch({model:'a',requirePinnedModel:true,
+    observeRouteFailure:()=>++scans===1?null:'free usage limit reached (provider log; no retry)',
+    routeFailurePollMs:60_000});
+  await driver.start();events.length=0;
+  await assert.rejects(()=>driver.prompt('hello'), /free usage limit reached/);
+  assert.equal(events.filter(e=>e.type==='result').length,0);
+});
+
+test('unavailable route diagnostic does not invent a quota result or crash the driver', async () => {
+  const {driver,events}=launch({model:'a',requirePinnedModel:true,observeRouteFailure:()=>{throw Error('read failed');},routeFailurePollMs:10});
+  await driver.start();events.length=0;
+  await driver.prompt('hello');
+  assert.equal(result(events).is_error,false);
+});

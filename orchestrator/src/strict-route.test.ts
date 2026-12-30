@@ -384,3 +384,18 @@ test('the opencode home of a launch is fresh and its manifest is checked at spaw
 test('the policy revision names this exact rule set', () => {
   assert.match(STRICT_ROUTE_POLICY_REVISION, /^[0-9a-f]{16}$/);
 });
+
+test('anonymous route hands the observer only its own fresh log tree, old launch cannot report quota for the next one', {skip:process.platform!=='linux'}, async () => {
+  const dir=scratch(),home=scratch();
+  try {
+    const env:NodeJS.ProcessEnv={};
+    const first=await requireStrictRoute({family:'opencode-anonymous-free',provider:null,model:'opencode/free',env,args:['acp'],cwd:dir,missionDir:dir,freeOnly:true},deps(home,dir));
+    assert.equal(first.observeFailure?.(),null);
+    const log=join(env.XDG_DATA_HOME!,'opencode','log');mkdirSync(log,{recursive:true});
+    writeFileSync(join(log,'provider.log'),'ERROR 2026-12-30T00:53:46.724Z free usage limit reached\n');
+    assert.match(first.observeFailure!()!,/free usage limit reached/);
+    const second=await requireStrictRoute({family:'opencode-anonymous-free',provider:null,model:'opencode/free',env,args:['acp'],cwd:dir,missionDir:dir,freeOnly:true},deps(home,dir));
+    assert.equal(first.observeFailure!(),null);
+    assert.equal(second.observeFailure!(),null);
+  } finally {rmSync(dir,{recursive:true,force:true});rmSync(home,{recursive:true,force:true});}
+});
