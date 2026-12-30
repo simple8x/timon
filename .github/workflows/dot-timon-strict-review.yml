@@ -58,7 +58,16 @@ jobs:
           set -o pipefail
           # The test's Python receiver must actually run; an unavailable crypto backend is not a pass.
           sudo env "PATH=$PATH" python3 -I -c 'import cryptography.hazmat.primitives.asymmetric.ed25519'
-          sudo env "PATH=$PATH" TMPDIR=/tmp/b31-root-tmp TIMON_HOME=/tmp/b31-root-tmp/home HOME=/tmp/b31-root-tmp npm test -- src/cloudflare-bridge.test.ts src/cloudflare-bridge-r1.test.ts src/cloudflare-bridge-r2.test.ts | tee "$RUNNER_TEMP/b31-root.tap"
+          # GitHub's runner home is private to its owner. Do not chmod that home or reduce isolation:
+          # give the five test UIDs a disposable, root-owned, read-only copy of the public pinned source.
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
+          stage="$(sudo mktemp -d /tmp/timon-b31-fixture.XXXXXXXX)"
+          trap 'sudo rm -rf -- "$stage"' EXIT
+          sudo chmod 0755 "$stage"
+          git -C "$GITHUB_WORKSPACE" archive --format=tar HEAD | sudo tar --no-same-owner -xf - -C "$stage"
+          sudo cp -a --no-preserve=ownership "$GITHUB_WORKSPACE/orchestrator/node_modules" "$stage/orchestrator/"
+          sudo chmod -R a+rX,go-w "$stage"
+          sudo env "PATH=$PATH" TMPDIR=/tmp/b31-root-tmp TIMON_HOME=/tmp/b31-root-tmp/home HOME=/tmp/b31-root-tmp npm --prefix "$stage/orchestrator" test -- src/cloudflare-bridge.test.ts src/cloudflare-bridge-r1.test.ts src/cloudflare-bridge-r2.test.ts | tee "$RUNNER_TEMP/b31-root.tap"
           grep -E '^ok [0-9]+ - R1-F3-03 real 4-UID isolation' "$RUNNER_TEMP/b31-root.tap" | grep -v '# SKIP'
           grep -Fx '# skipped 0' "$RUNNER_TEMP/b31-root.tap"
           echo 'PASS_B31_REAL_MULTI_UID_ZERO_SKIP'
