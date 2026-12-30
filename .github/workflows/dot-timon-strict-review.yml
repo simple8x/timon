@@ -50,6 +50,18 @@ jobs:
           src/strict-host-preflight.test.ts src/environment-role.test.ts src/aios-public-fence.test.ts src/agent-fence-launch.test.ts src/backends/no-provider-names.test.ts src/backends/sdk-provider-mirror.test.ts src/plugins/contract-surface.test.ts src/host/job-run.test.ts src/plugins-bundled/missions/fence-grant-routes.test.ts src/plugins-bundled/missions/permission-mode.test.ts src/strict-route.test.ts src/strict-route-probes.test.ts src/strict-opencode-quota.test.ts src/backends/acp/driver.test.ts src/turn-retry.test.ts src/free-only-policy.test.ts src/free-only-dispatcher.test.ts src/free-route-stop-lifecycle.test.ts src/backends/binary-identity.test.ts
           src/official-providers/opencode-config.test.ts src/plugins/provider-acp.test.ts
           src/plugins-bundled/http/routes.test.ts
+          src/cloudflare-bridge.test.ts src/cloudflare-bridge-r1.test.ts src/cloudflare-bridge-r2.test.ts src/strict-cloudflare-route.test.ts src/cloudflare-broker-strict.test.ts
+      - name: B31 bridge OS-boundary tests as root (chown socket, tmpfs disk full, agent as another uid, 4-UID receiver isolation; disposable runner)
+        run: |
+          # Root-owned scratch under /tmp: the route refuses files under directories another uid can change.
+          sudo mkdir -p -m 0755 /tmp/b31-root-tmp
+          set -o pipefail
+          # The test's Python receiver must actually run; an unavailable crypto backend is not a pass.
+          sudo env "PATH=$PATH" python3 -I -c 'import cryptography.hazmat.primitives.asymmetric.ed25519'
+          sudo env "PATH=$PATH" TMPDIR=/tmp/b31-root-tmp TIMON_HOME=/tmp/b31-root-tmp/home HOME=/tmp/b31-root-tmp npm test -- src/cloudflare-bridge.test.ts src/cloudflare-bridge-r1.test.ts src/cloudflare-bridge-r2.test.ts | tee "$RUNNER_TEMP/b31-root.tap"
+          grep -E '^ok [0-9]+ - R1-F3-03 real 4-UID isolation' "$RUNNER_TEMP/b31-root.tap" | grep -v '# SKIP'
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/b31-root.tap"
+          echo 'PASS_B31_REAL_MULTI_UID_ZERO_SKIP'
   linux-daemon:
     name: Ubuntu full daemon, part ${{ matrix.shard }}
     runs-on: ubuntu-latest

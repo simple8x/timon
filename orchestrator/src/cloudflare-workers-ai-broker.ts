@@ -25,21 +25,30 @@
  *     local refusal and reach no provider. 429+3036 quota and 403+5035 paid-only are explicit;
  *     a 429 without 3036 is NOT read as quota.
  *  B7 Receipts hold the outcome, status, provider code and the digest of the bytes sent, never
- *     the credential, the capability or the content. */
+ *     the credential, the capability or the content.
+ *  B8 (B31, protected AIOS lane only; `lane` set): the authority admits each send of the exact
+ *     canonical bytes (digest + size) before the wire; the admitted ordinal (`sendSeq`) is
+ *     separate from the diagnostic `seq` that also counts local refusals. The answer reaches the
+ *     client only after its VALIDATED record is durable and acknowledged; `completed` only after
+ *     the delivery is durable and acknowledged, otherwise `unknown-unpersisted`. Without `lane`
+ *     nothing of B1-B7 changes (legacy receipts keep their exact shape). */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { parseStrictJson, parseStrictJsonBytes, StrictJsonError } from './strict-json.js';
+import type { LaneAdmission, LaneOutcome, ProtectedLane } from './cloudflare-bridge.js';
 
 export type BrokerOutcome =
   | 'completed' | 'held' | 'refused-local' | 'refused-stopped' | 'aborted-before-send'
   | 'quota-terminal' | 'paid-only-terminal' | 'capacity-terminal' | 'http-terminal'
   | 'unknown-timeout' | 'unknown-transport' | 'unknown-truncated' | 'unknown-invalid' | 'unknown-cancelled' | 'unknown-undelivered'
-  | 'route-violation';
+  | 'unknown-unpersisted' | 'route-violation';
 
 export type BrokerReceipt = {
   seq: number; at: string; outcome: BrokerOutcome; status: number | null; code: number | null;
   requestSha256: string | null; upstream: boolean; reason: string;
+  /** B8, protected lane only: the admitted send ordinal, null when nothing was admitted. */
+  sendSeq?: number | null;
 };
 
 export type UpstreamResponse = {
@@ -69,6 +78,10 @@ export type BrokerConfig = {
   gate: FreeEvidenceGate;
   fetch: UpstreamFetch;
   onReceipt?: (receipt: BrokerReceipt) => void;
+  /** B8: the protected AIOS lane (cloudflare-bridge.ts). Absent = standalone B29 route. */
+  lane?: ProtectedLane;
+  /** Synchronous drift check right before every dispatch (binding/credential identity). */
+  sendWitness?: () => string | null;
 };
 
 export type Broker = {
@@ -498,8 +511,10 @@ export async function startCloudflareBroker(cfg: BrokerConfig): Promise<Broker> 
   let port = 0;
   const controllers = new Set<AbortController>();
 
+  const lane = cfg.lane;
   const receipt = (outcome: BrokerOutcome, reason: string, extra: Partial<BrokerReceipt> = {}): void => {
-    const row: BrokerReceipt = { seq: ++seq, at: new Date().toISOString(), outcome, status: null, code: null, requestSha256: null, upstream: false, reason, ...extra };
+    const row: BrokerReceipt = { seq: ++seq, at: new Date().toISOString(), outcome, status: null, code: null, requestSha256: null, upstream: false, reason, ...(lane ? { sendSeq: null } : {}), ...extra };
+    if (!lane) delete row.sendSeq;
     receipts.push(row);
     try { cfg.onReceipt?.(row); } catch { /* a receipt sink never decides */ }
   };
@@ -521,7 +536,9 @@ export async function startCloudflareBroker(cfg: BrokerConfig): Promise<Broker> 
     controllers.add(admission);
     let timedOut = false;
     // One deadline from admission: body, evidence gate and provider call together.
-    const timer = setTimeout(() => { timedOut = true; admission.abort(); }, cfg.requestTimeoutMs);
+    // B8: the lane's records after a STOP still run under the same owner deadline (not the STOP).
+    const deadline = new AbortController();
+    const timer = setTimeout(() => { timedOut = true; admission.abort(); deadline.abort(); }, cfg.requestTimeoutMs);
     const signal = admission.signal;
     const beforeSend = (digest: string | null): boolean => {
       if (halted()) { receipt('refused-stopped', stop?.reason ?? 'launch ended', { requestSha256: digest }); sendLocal(res, 503, 'route stopped'); return false; }
@@ -544,8 +561,38 @@ export async function startCloudflareBroker(cfg: BrokerConfig): Promise<Broker> 
         const why = `HOLD before inference: ${(error as Error).message}`;
         latch('held', why); receipt('held', why, { requestSha256: digest }); sendLocal(res, 503, why); return;
       }
-      // The last checks and the send, in one synchronous step (B4).
-      if (!beforeSend(digest)) return;
+      // B8: the authority admits these exact bytes (protected lane only).
+      let adm: LaneAdmission | null = null;
+      if (lane) {
+        if (!beforeSend(digest)) return;
+        try { adm = await abortable(lane.admit({ requestSha256: digest, requestBytes: checked.bytes.length }, signal), signal); }
+        catch (error) {
+          if (error instanceof Aborted || signal.aborted || halted()) { lane.latch('stopped while the admission was asked'); beforeSend(digest); return; }
+          const why = `HOLD before inference: ${(error as Error).message}`;
+          latch('held', why); receipt('held', why, { requestSha256: digest }); sendLocal(res, 503, why); return;
+        }
+      }
+      const notDispatched = (why: string): void => {
+        if (!lane || !adm) return;
+        const a = adm;
+        void lane.record(a, { outcome: 'not-dispatched', upstream: false, status: null, code: null, responseSha256: null, phase: 'not-dispatched' }, deadline.signal).catch(() => undefined);
+        lane.latch(why);
+      };
+      // The last checks and the send, in one synchronous step (B4): the linearization point.
+      const drift = cfg.sendWitness?.() ?? null;
+      if (drift) {
+        const why = `route drift before the send: ${drift}`;
+        latch('refused-stopped', why); receipt('refused-stopped', why, { requestSha256: digest, ...(adm ? { sendSeq: adm.ordinal } : {}) });
+        notDispatched(why); sendLocal(res, 503, why); return;
+      }
+      if (!beforeSend(digest)) { notDispatched('stopped before the dispatch'); return; }
+      if (lane && adm) {
+        try { lane.dispatch(adm, digest); }
+        catch (error) {
+          const why = `HOLD before inference: ${(error as Error).message}`;
+          latch('held', why); receipt('held', why, { requestSha256: digest, sendSeq: adm.ordinal }); notDispatched(why); sendLocal(res, 503, why); return;
+        }
+      }
       calls++;
       const sent = cfg.fetch(cfg.endpoint, {
         method: 'POST',
@@ -553,24 +600,34 @@ export async function startCloudflareBroker(cfg: BrokerConfig): Promise<Broker> 
         body: checked.bytes, signal, redirect: 'error',
       });
       const unknown = (): BrokerOutcome => (timedOut ? 'unknown-timeout' : clientGone ? 'unknown-cancelled' : 'unknown-transport');
+      const sendSeq = adm ? { sendSeq: adm.ordinal } : {};
+      /** After the dispatch every end is recorded with the authority; a failed record only
+       * keeps it UNKNOWN there (nothing is retried). The lane's own signal: the request's may be over. */
+      const recordEnd = async (out: Omit<LaneOutcome, 'phase'>): Promise<void> => {
+        if (!lane || !adm) return;
+        await lane.record(adm, { ...out, phase: 'terminal' }, deadline.signal).catch(() => undefined);
+      };
       let upstream: UpstreamResponse;
       try { upstream = await abortable(sent, signal); } catch {
         // Sent or not, the provider may have run it: never replayed.
         const outcome = unknown();
         const why = `Cloudflare Workers AI call ${outcome.replace('unknown-', '')}: outcome UNKNOWN, no retry`;
-        latch(outcome, why); receipt(outcome, why, { requestSha256: digest, upstream: true }); sendLocal(res, 502, why); return;
+        latch(outcome, why); receipt(outcome, why, { requestSha256: digest, upstream: true, ...sendSeq });
+        await recordEnd({ outcome, upstream: true, status: null, code: null, responseSha256: null }); sendLocal(res, 502, why); return;
       }
-      const meta = { status: upstream.status, requestSha256: digest, upstream: true };
+      const meta = { status: upstream.status, requestSha256: digest, upstream: true, ...sendSeq };
       if (upstream.redirected || (upstream.url && upstream.url !== cfg.endpoint)) {
         const why = 'Cloudflare Workers AI answer came from another URL; no retry';
         latch('route-violation', why); receipt('route-violation', why, meta);
-        await upstream.body?.cancel().catch(() => undefined); sendLocal(res, 502, why); return;
+        await upstream.body?.cancel().catch(() => undefined);
+        await recordEnd({ outcome: 'route-violation', upstream: true, status: upstream.status, code: null, responseSha256: null }); sendLocal(res, 502, why); return;
       }
       if (upstream.status !== 200) {
         const text = await abortable(readCappedText(upstream.body, ERROR_BODY_CAP), signal).catch(() => '');
         const code = providerErrorCode(text);
         const { outcome, reason } = classifyRefusal(upstream.status, code);
         latch(outcome, reason); receipt(outcome, reason, { ...meta, code });
+        await recordEnd({ outcome, upstream: true, status: upstream.status, code, responseSha256: null });
         sendLocal(res, upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502, reason); return;
       }
       // B5: the whole answer, bounded and validated, before the client gets a byte.
@@ -601,12 +658,32 @@ export async function startCloudflareBroker(cfg: BrokerConfig): Promise<Broker> 
           ? (error.violation ? 'route-violation' : /without \[DONE\]|ended without|ends inside/.test(error.message) ? 'unknown-truncated' : 'unknown-invalid')
           : error instanceof StrictJsonError ? 'unknown-invalid' : unknown();
         const why = `Cloudflare Workers AI answer ${error instanceof Invalid && error.violation ? 'violated the route' : 'refused'} (${(error as Error).message.slice(0, 160)}): outcome UNKNOWN, no retry`;
-        latch(outcome, why); receipt(outcome, why, meta); sendLocal(res, 502, why); return;
+        latch(outcome, why); receipt(outcome, why, meta);
+        await recordEnd({ outcome, upstream: true, status: 200, code: null, responseSha256: null }); sendLocal(res, 502, why); return;
+      }
+      const answerSha = sha256(answer);
+      // B8: validated is not persisted is not delivered. The client gets nothing the authority
+      // has not durably acknowledged as validated.
+      if (lane && adm) {
+        try { await lane.record(adm, { outcome: 'validated', upstream: true, status: 200, code: null, responseSha256: answerSha, phase: 'validated' }, signal); }
+        catch (error) {
+          const why = `validated answer not durably recorded (${(error as Error).message.slice(0, 120)}): not delivered, outcome UNKNOWN, no retry`;
+          latch('unknown-unpersisted', why); receipt('unknown-unpersisted', why, meta); sendLocal(res, 502, why); return;
+        }
       }
       const delivered = await deliver(res, type, answer);
       if (!delivered) {
         const why = 'Cloudflare Workers AI answer was not handed to the client: outcome UNKNOWN, no retry';
-        latch('unknown-undelivered', why); receipt('unknown-undelivered', why, meta); return;
+        latch('unknown-undelivered', why); receipt('unknown-undelivered', why, meta);
+        if (lane && adm) await lane.delivery(adm, false, answerSha, deadline.signal).catch(() => undefined);
+        return;
+      }
+      if (lane && adm) {
+        try { await lane.delivery(adm, true, answerSha, deadline.signal); }
+        catch (error) {
+          const why = `answer delivered but its completion is not durably recorded (${(error as Error).message.slice(0, 120)}): outcome UNKNOWN, no further send`;
+          latch('unknown-unpersisted', why); receipt('unknown-unpersisted', why, meta); return;
+        }
       }
       receipt('completed', 'valid answer delivered', meta);
     } finally {
@@ -617,12 +694,18 @@ export async function startCloudflareBroker(cfg: BrokerConfig): Promise<Broker> 
     }
   };
 
+  const run = (req: IncomingMessage, res: ServerResponse): Promise<void> => handle(req, res).catch(() => {
+    latch('unknown-transport', 'broker internal failure');
+    receipt('unknown-transport', 'broker internal failure');
+    try { sendLocal(res, 500, 'broker internal failure'); } catch { /* socket gone */ }
+  });
+  // B8: on the protected lane a request waits for the one before it to finish its records
+  // (the client may send its next turn the moment it has the answer); close() waits too, so
+  // the end of the launch never cuts a completion record short. Standalone: unchanged.
+  let tail: Promise<void> = Promise.resolve();
   const server = createServer((req, res) => {
-    handle(req, res).catch(() => {
-      latch('unknown-transport', 'broker internal failure');
-      receipt('unknown-transport', 'broker internal failure');
-      try { sendLocal(res, 500, 'broker internal failure'); } catch { /* socket gone */ }
-    });
+    if (!lane) { void run(req, res); return; }
+    tail = tail.then(() => run(req, res));
   });
   server.headersTimeout = 10_000;
   await new Promise<void>((resolve, reject) => {
@@ -642,7 +725,7 @@ export async function startCloudflareBroker(cfg: BrokerConfig): Promise<Broker> 
     close: () => {
       ended = true;
       for (const c of controllers) c.abort();
-      closed ??= new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });
+      closed ??= tail.then(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
       return closed;
     },
   };

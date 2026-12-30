@@ -1,4 +1,4 @@
-import { bindAiosBackendLaunch, requireAiosMissionBinding, finalizeAiosBackendLaunch, requireAiosInitialRoute } from './aios-public-fence.js';
+import { aiosRouteContext, bindAiosBackendLaunch, requireAiosMissionBinding, finalizeAiosBackendLaunch, requireAiosInitialRoute } from './aios-public-fence.js';
 import { localLlmLevers, withLocalLlmLevers } from './local-llm.js';
 import { daemonMessage } from './daemon-message.js';
 import type { DispatchHold } from './dispatch-wait.js';
@@ -2908,6 +2908,7 @@ async function spawnMissionProcess(
         family: resolveStrictRouteFamily(bound?.family ?? null, spawnOpts.cfg.model), provider: bound?.provider ?? null, model: spawnOpts.cfg.model,
         env: procEnv, args: spec.args, cwd: cwd ?? null, missionDir: tmpDir, freeOnly,
         fencePolicy: launch.fence?.state === 'fenced' ? launch.fence.policy : null,
+        aios: aiosRouteContext(agentName, missionId),
       });
       // A route that holds something for this launch (the Cloudflare broker) lets it go on any refusal below.
       routeAfterExit = route.afterExit;

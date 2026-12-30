@@ -553,6 +553,9 @@ export type RouteLaunch = {
   freeOnly: boolean;
   /** The mission fence of this launch (a route that keeps a credential checks it cannot be read). */
   fencePolicy?: FencePolicy | null;
+  /** B31: a PROTECTED AIOS mission (aios-public-fence.ts `aiosRouteContext`). A route that keeps
+   * its own send authority (the Cloudflare broker) then needs the authenticated AIOS bridge. */
+  aios?: { agent: string; mission: string; fenceProfilePath: string | undefined } | null;
 };
 export type RouteDeps = { fetch: RouteFetch; home: () => string; platform: NodeJS.Platform; retainingRoots: () => string; cloudflare?: CloudflareRouteDeps };
 const defaultDeps: RouteDeps = { fetch: defaultRouteFetch, home: homedir, platform: process.platform, retainingRoots: () => process.env.TIMON_STRICT_RETAINING_ROUTE_ROOTS ?? '' };

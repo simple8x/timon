@@ -23,6 +23,11 @@ export function aiosWriterRouteAllowed(backend: string, model: string | null | u
     && typeof model === 'string' && model.startsWith(`${CLOUDFLARE_ROUTE.modelNamespace}/@`); // portability: provider/model identifier, not a filesystem path
 }
 
+/** B31: what a route must know of a PROTECTED AIOS mission (null for every other mission). */
+export function aiosRouteContext(agent: string, mission: string, profilePath = process.env.TIMON_AIOS_PUBLIC_FENCE_PROFILE): { agent: string; mission: string; fenceProfilePath: string | undefined } | null {
+  return agent.toLowerCase().startsWith(AIOS_FENCED_PREFIX) ? { agent, mission, fenceProfilePath: profilePath } : null;
+}
+
 export function requireAiosInitialRoute(ctx: {agent:string;marker?:string;backend:string;model?:string|null;strict:boolean;resume:boolean;remote:boolean}, profilePath=process.env.TIMON_AIOS_PUBLIC_FENCE_PROFILE): void {
   requireAiosMissionBinding(ctx.agent,ctx.marker);
   if (ctx.marker===undefined) return;

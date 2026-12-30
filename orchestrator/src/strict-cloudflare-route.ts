@@ -20,13 +20,18 @@
  *  C5 Egress fixed to the account's chat/completions URL; no other provider, model, account
  *     or endpoint; no retry, no rotation, STOP on any non-success (broker B1-B5).
  *  C6 Re-checked synchronously before spawn (witness): env, home, args, binding and
- *     credential file identity, broker state. */
+ *     credential file identity, broker state; and again before EVERY send (B31 sendWitness).
+ *  C7 (B31) A PROTECTED AIOS mission (`RouteLaunch.aios`) runs only through the authenticated
+ *     AIOS bridge (cloudflare-bridge.ts): no bridge configured, an unvouched authority, a wrong
+ *     profile or any refusal = HOLD before the broker starts. Production configures none. */
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { isAbsolute, join, relative } from 'node:path';
+import { canonicalPath as canonical, readPrivate as readPrivateFile, sameFile, type PrivateRead } from './private-file.js';
 import { fenceAccess, type FencePolicy } from './host/isolation.js';
 import { MissionPreflightRefusedError } from './resources.js';
 import { startCloudflareBroker, type Broker, type BrokerReceipt, type UpstreamFetch } from './cloudflare-workers-ai-broker.js';
+import { BridgeRefusal, openProtectedLane, trustedFileSha256, type BridgeProfile, type BridgeTransport, type JournalIo, type ProtectedLane } from './cloudflare-bridge.js';
 import { CLOUDFLARE_FREE_EVIDENCE_SOURCES, CLOUDFLARE_QUALIFIED_MODELS, CLOUDFLARE_ROUTE, type CloudflareModelQualification } from './strict-cloudflare-constants.js';
 import {
   OPENCODE_FIXED_FLAGS, STRICT_ROUTE_POLICY_REVISION, opencodeArgsProblems, opencodeHomeProblems, opencodeHostProblems,
@@ -54,46 +59,10 @@ export function cloudflareEndpoint(accountId: string): string {
 
 export function cloudflareOpencodeModel(model: string): string { return `${CLOUDFLARE_ROUTE.modelNamespace}/${model}`; }
 
-// ------------------------------------------------------------ private files
-
-function canonical(p: unknown): p is string { return typeof p === 'string' && isAbsolute(p) && normalize(p) === p && !p.includes('\0'); }
-
-/** Every ancestor is a real directory nobody but root or the daemon user can rewrite
- * (a root-owned sticky directory such as /tmp keeps others from replacing an entry). */
-function ancestorsSafe(path: string, uid: number): boolean {
-  for (let dir = dirname(path); ; dir = dirname(dir)) {
-    const s = lstatSync(dir);
-    if (!s.isDirectory() || s.isSymbolicLink() || (s.uid !== 0 && s.uid !== uid)) return false;
-    if ((s.mode & 0o022) && !((s.mode & 0o1000) && s.uid === 0)) return false;
-    if (dir === '/') return true;
-  }
-}
-
-type FileId = { dev: number; ino: number; size: number; mtimeMs: number };
-type PrivateRead = { text: string; id: FileId };
+// ------------------------------------------------------------ private files (private-file.ts)
 
 function readPrivate(path: unknown, what: string, opts: { uid: number; owners: readonly number[]; maxBytes: number; noGroupOther: boolean }): PrivateRead {
-  if (!canonical(path)) refuse(`${what} path is not canonical and absolute`);
-  let fd: number | undefined;
-  try {
-    if (realpathSync(path) !== path) refuse(`${what} path goes through a link`);
-    if (!ancestorsSafe(path, opts.uid)) refuse(`${what} sits under a directory others can change`);
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const s = fstatSync(fd);
-    if (!s.isFile() || s.nlink !== 1 || !opts.owners.includes(s.uid)) refuse(`${what} is not a single-link file of the expected owner`);
-    if (opts.noGroupOther ? (s.mode & 0o077) : (s.mode & 0o022)) refuse(`${what} permissions are too open`);
-    if (s.size < 1 || s.size > opts.maxBytes) refuse(`${what} size is out of bounds`);
-    const raw = readFileSync(fd);
-    if (raw.length !== s.size) refuse(`${what} changed while read`);
-    return { text: new TextDecoder('utf-8', { fatal: true }).decode(raw), id: { dev: s.dev, ino: s.ino, size: s.size, mtimeMs: s.mtimeMs } };
-  } catch (error) {
-    if (error instanceof MissionPreflightRefusedError) throw error;
-    return refuse(`${what} cannot be read safely`);
-  } finally { if (fd !== undefined) closeSync(fd); }
-}
-
-function sameFile(path: string, id: FileId): boolean {
-  try { const s = lstatSync(path); return s.isFile() && s.dev === id.dev && s.ino === id.ino && s.size === id.size && s.mtimeMs === id.mtimeMs; } catch { return false; }
+  return readPrivateFile(path, what, opts, refuse);
 }
 
 /** C1: the operator binding, exact. */
@@ -231,6 +200,23 @@ export type CloudflareRouteDeps = {
   maxRequestBytes: number;
   maxResponseBytes: number;
   onReceipt?: (receipt: BrokerReceipt) => void;
+  /** B31: the authenticated AIOS bridge of a protected mission. Absent/null = protected HOLD. */
+  bridge?: CloudflareBridgeDeps | null;
+};
+
+export type CloudflareBridgeDeps = {
+  /** The operator's private bridge profile (cloudflare-bridge.ts `timon.cf-bridge-profile.v1`). */
+  profilePath: () => string | undefined;
+  /** Owners a profile (and the AIOS fence profile it binds) may have. */
+  trustedOwners: readonly number[];
+  /** Release-vouched authority keys; production list is EMPTY. */
+  vouchedAuthorities: readonly string[];
+  /** Daemon-private (0700) directory of the per-operation journals. */
+  journalDir: string;
+  transport?: (profile: BridgeProfile) => BridgeTransport;
+  journalIo?: JournalIo;
+  /** TEST-ONLY: a fixture authority on the daemon's own uid. Production deps never set it. */
+  sameUidAuthority?: 'TEST-ONLY-fixture';
 };
 
 const defaultUpstreamFetch: UpstreamFetch = async (url, init) => {
@@ -249,6 +235,8 @@ export function productionCloudflareDeps(base: { home: () => string; platform: N
     maxRequestBytes: 16 * 1024 * 1024,
     // PROPOSED: same bound for a whole answer (hence any SSE line, event or tool arguments).
     maxResponseBytes: 16 * 1024 * 1024,
+    // B31: no authenticated AIOS bridge is configured in production: a protected AIOS mission is HOLD.
+    bridge: null,
     onReceipt: (r) => process.stderr.write(`[strict-route:cloudflare] receipt seq=${r.seq} outcome=${r.outcome} status=${r.status ?? '-'} code=${r.code ?? '-'} upstream=${r.upstream} request=${r.requestSha256?.slice(0, 16) ?? '-'}\n`),
   };
 }
@@ -269,6 +257,9 @@ async function prepareCloudflareRoute(deps: CloudflareRouteDeps, launch: RouteLa
   const binding = parseCloudflareBinding(bindingRead.text, deps.models);
   if (launch) {
     if (launch.model !== cloudflareOpencodeModel(binding.model)) refuse('the launch does not ask for exactly the bound model');
+    // C7: a protected AIOS mission never runs on the standalone broker.
+    if (launch.aios && !deps.bridge) hold('a protected AIOS mission needs the authenticated AIOS bridge (B31); none is configured');
+    if (launch.aios && !launch.aios.fenceProfilePath) hold('a protected AIOS mission names no AIOS fence profile');
     fail(opencodeHostProblems(deps.home(), deps.platform));
     requireRetainingRouteAllowed(launch.cwd, deps.retainingRoots());
     fail(opencodeArgsProblems(launch.args));
@@ -310,10 +301,39 @@ export async function qualifyCloudflareRoute(deps: CloudflareRouteDeps): Promise
 export async function requireCloudflareRoute(input: RouteLaunch, deps: CloudflareRouteDeps): Promise<RouteGrant> {
   const { bindingPath, bindingRead, binding, credRead, credential, gate } = await prepareCloudflareRoute(deps, input);
   const endpoint = cloudflareEndpoint(binding.accountId);
-  const broker: Broker = await startCloudflareBroker({
-    endpoint, model: binding.model, credential, requestTimeoutMs: binding.requestTimeoutMs, maxRequestBytes: deps.maxRequestBytes, maxResponseBytes: deps.maxResponseBytes,
-    gate, fetch: deps.fetch, ...(deps.onReceipt ? { onReceipt: deps.onReceipt } : {}),
-  });
+  // C7: the lane (session with the AIOS authority) exists before the broker, or nothing starts.
+  let lane: ProtectedLane | undefined;
+  if (input.aios) {
+    const bridge = deps.bridge!;
+    const uid = deps.uid();
+    try {
+      const profilePath = bridge.profilePath();
+      if (!profilePath) hold('no AIOS bridge profile is named');
+      const fenceProfileSha256 = trustedFileSha256(input.aios.fenceProfilePath!, bridge.trustedOwners, uid, 8192);
+      lane = await openProtectedLane({
+        profilePath, trustedOwners: bridge.trustedOwners, vouchedAuthorities: bridge.vouchedAuthorities, journalDir: bridge.journalDir,
+        uid, now: deps.now, launch: { agent: input.aios.agent, mission: input.aios.mission, fenceProfileSha256 },
+        route: { model: binding.model, bindingSha256: binding.digest }, signal: AbortSignal.timeout(binding.requestTimeoutMs),
+        ...(bridge.transport ? { transport: bridge.transport } : {}), ...(bridge.journalIo ? { journalIo: bridge.journalIo } : {}),
+        ...(bridge.sameUidAuthority ? { sameUidAuthority: bridge.sameUidAuthority } : {}),
+      });
+    } catch (error) {
+      if (error instanceof BridgeRefusal) hold(error.message);
+      throw error;
+    }
+  }
+  const sendWitness = (): string | null => {
+    if (!sameFile(bindingPath, bindingRead.id)) return 'binding file changed after the preflight';
+    if (!sameFile(binding.credentialFile, credRead.id)) return 'credential file changed after the preflight';
+    return lane?.problem() ?? null;
+  };
+  let broker: Broker;
+  try {
+    broker = await startCloudflareBroker({
+      endpoint, model: binding.model, credential, requestTimeoutMs: binding.requestTimeoutMs, maxRequestBytes: deps.maxRequestBytes, maxResponseBytes: deps.maxResponseBytes,
+      gate, fetch: deps.fetch, ...(deps.onReceipt ? { onReceipt: deps.onReceipt } : {}), ...(lane ? { lane, sendWitness } : {}),
+    });
+  } catch (error) { lane?.close(); throw error; }
   try {
     const home = prepareOpencodeHome(input.missionDir);
     applyCloudflareOpencodeRoute(input.env, binding.model, home, broker);
@@ -337,12 +357,13 @@ export async function requireCloudflareRoute(input: RouteLaunch, deps: Cloudflar
         ...custodyProblems(binding.credentialFile, input.fencePolicy, [input.cwd, input.missionDir]),
         ...(sameFile(bindingPath, bindingRead.id) ? [] : ['binding file changed after the preflight']),
         ...(sameFile(binding.credentialFile, credRead.id) ? [] : ['credential file changed after the preflight']),
+        ...(lane?.problem() ? [`AIOS bridge ${lane.problem()}`] : []),
       ];
       if (problems.length) { broker.latch(problems[0]!); refuse(problems[0]!); }
     };
     return {
       evidence, witness, observeFailure: probe,
-      afterExit: async () => { const reason = broker.terminalReason(); await broker.close(); return reason; },
+      afterExit: async () => { const reason = broker.terminalReason(); try { await broker.close(); } finally { lane?.close(); } return reason; },
     };
-  } catch (error) { await broker.close(); throw error; }
+  } catch (error) { try { await broker.close(); } finally { lane?.close(); } throw error; }
 }
